@@ -1,0 +1,33 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Distribution / packaging
+build/
+dist/
+*.spec.bak
+*.egg-info/
+
+# Virtual environments
+.env
+.venv
+env/
+venv/
+ENV/
+
+# Temporary caches & icons
+cache/thumbnails/
+cache/icons/temp_*.apk
+
+# IDE & Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Windows temporary / OS files
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
