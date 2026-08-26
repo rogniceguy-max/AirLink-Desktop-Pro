@@ -7,7 +7,7 @@ class ClipboardSyncWorker(QThread):
     clipboard_synced = Signal(str, str) # direction ('pc_to_phone' or 'phone_to_pc'), text_preview
 
     def __init__(self, device_id: str, parent=None):
-        super().__init__(parent)
+        super().__init__(None)
         self.device_id = device_id
         self.running = True
         self.last_pc_text = ""

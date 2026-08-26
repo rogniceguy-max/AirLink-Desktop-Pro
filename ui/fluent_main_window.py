@@ -54,7 +54,7 @@ def create_page_header(title_text: str, subtitle_text: str, parent: QWidget) -> 
 class StatusCapsule(QLabel):
     """ 设备在线/离线状态胶囊 """
     def __init__(self, parent=None):
-        super().__init__(parent)
+        super().__init__(None)
         self.setFixedHeight(30)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.set_offline()
@@ -94,7 +94,7 @@ class StatusCapsule(QLabel):
 class SquareAppCard(QWidget):
     """ 纯净 Fluent 2 应用卡片：无外层多余灰框，仅应用图标为圆角方框，文字居中在框外 """
     def __init__(self, app: Dict, icon: QIcon, on_click_callback, parent=None):
-        super().__init__(parent)
+        super().__init__(None)
         self.app = app
         self.on_click_callback = on_click_callback
         self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
@@ -190,7 +190,13 @@ class DraggablePhotoCard(CardWidget):
         name_lbl.setStyleSheet(f"font-size: 11px; color: {SUBTITLE_COLOR};")
         layout.addWidget(name_lbl, alignment=Qt.AlignmentFlag.AlignCenter)
 
+    def update_thumbnail(self, thumb_path: str):
+        if os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 0:
+            pix = QPixmap(thumb_path)
+            self.thumb_lbl.setPixmap(pix.scaled(104, 104, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation))
+
     def mousePressEvent(self, event):
+
         if event.button() == Qt.MouseButton.LeftButton:
             self.drag_start_pos = event.pos()
         super().mousePressEvent(event)
@@ -226,7 +232,7 @@ class DraggablePhotoCard(CardWidget):
 # -------------------------------------------------------------------------
 class WorkspaceInterface(ScrollArea):
     def __init__(self, main_win, parent=None):
-        super().__init__(parent)
+        super().__init__(None)
         self.main_win = main_win
         self.setObjectName("workspaceInterface")
         self.view = QWidget(self)
@@ -331,7 +337,7 @@ class WorkspaceInterface(ScrollArea):
         self.sw_screen_off.setChecked(True)
         self.sw_screen_off.setOnText("")
         self.sw_screen_off.setOffText("")
-        ctrl_row.addWidget(BodyLabel("物理息屏 手机屏幕保持关闭:", self.hero_card))
+        ctrl_row.addWidget(BodyLabel("息屏启动:", self.hero_card))
         ctrl_row.addWidget(self.sw_screen_off)
         ctrl_row.addStretch()
 
@@ -407,7 +413,7 @@ class WorkspaceInterface(ScrollArea):
 # -------------------------------------------------------------------------
 class AppHubInterface(ScrollArea):
     def __init__(self, main_win, parent=None):
-        super().__init__(parent)
+        super().__init__(None)
         self.main_win = main_win
         self.setObjectName("appHubInterface")
         self.view = QWidget(self)
@@ -528,25 +534,72 @@ class AppHubInterface(ScrollArea):
 # 6. Dedicated Photo Gallery Interface (沉浸式无限滚动瀑布流 零多余标题 零括号)
 # -------------------------------------------------------------------------
 class PhotoLoaderThread(QThread):
-    """ 异步批量拉取照片缩略图线程 彻底杜绝 UI 卡顿 """
-    batch_loaded = Signal(list, int) # items, start_idx
+    """ 异步流式拉取照片缩略图线程 彻底杜绝 UI 卡顿与线程销毁崩溃 """
+    photo_ready = Signal(dict, int) # photo_item, global_idx
+    batch_finished = Signal()
 
     def __init__(self, device_id: str, photo_names: List[str], start_idx: int, page_size: int = 24, parent=None):
-        super().__init__(parent)
+        super().__init__(None)
         self.device_id = device_id
         self.photo_names = photo_names
         self.start_idx = start_idx
         self.page_size = page_size
+        self._is_stopped = False
+
+    def stop(self):
+        self._is_stopped = True
 
     def run(self):
-        items = MediaHub.get_photo_items_page(self.device_id, self.photo_names, self.start_idx, self.page_size)
-        self.batch_loaded.emit(items, self.start_idx)
+        target_names = self.photo_names[self.start_idx : self.start_idx + self.page_size]
+        import subprocess
+        from core.media_hub import THUMB_DIR, ADB_BIN
+
+        for rel_idx, name in enumerate(target_names):
+            if self._is_stopped:
+                break
+            global_idx = self.start_idx + rel_idx
+            check_paths = [
+                f"/sdcard/DCIM/Camera/{name}",
+                f"/sdcard/DCIM/Screenshots/{name}",
+                f"/sdcard/Pictures/Screenshots/{name}",
+                f"/sdcard/Pictures/{name}"
+            ]
+            thumb_local = os.path.join(THUMB_DIR, f"thumb_{name}")
+
+            if not os.path.exists(thumb_local) or os.path.getsize(thumb_local) == 0:
+                for rp in check_paths:
+                    if self._is_stopped:
+                        break
+                    pull_res = subprocess.run(
+                        [ADB_BIN, "-s", self.device_id, "pull", rp, thumb_local],
+                        capture_output=True, timeout=4, creationflags=subprocess.CREATE_NO_WINDOW
+                    )
+                    if pull_res.returncode == 0 and os.path.exists(thumb_local):
+                        try:
+                            from PIL import Image
+                            with Image.open(thumb_local) as img:
+                                img.thumbnail((200, 200))
+                                img.save(thumb_local)
+                        except Exception:
+                            pass
+                        break
+
+            if not self._is_stopped:
+                item = {
+                    "name": name,
+                    "remote_paths": check_paths,
+                    "thumb_local": thumb_local
+                }
+                self.photo_ready.emit(item, global_idx)
+
+        if not self._is_stopped:
+            self.batch_finished.emit()
 
 
 class PhotoGalleryInterface(ScrollArea):
     """ 手机相册板块：单一纯净大标题、无限滚动触底自动加载更多、即点即看高清大图 """
     def __init__(self, main_win, parent=None):
-        super().__init__(parent)
+        super().__init__(None)
         self.main_win = main_win
         self.setObjectName("photoGalleryInterface")
         self.view = QWidget(self)
@@ -605,6 +658,10 @@ class PhotoGalleryInterface(ScrollArea):
 
     def reset_and_index(self, photo_names: List[str]):
         """ 重置并开始从第 0 页加载 """
+        if self.loader_thread and self.loader_thread.isRunning():
+            self.loader_thread.stop()
+            self.loader_thread.wait(500)
+
         self.all_photo_names = photo_names
         self.current_loaded_count = 0
         self.is_loading = False
@@ -624,42 +681,65 @@ class PhotoGalleryInterface(ScrollArea):
     def load_next_page(self):
         if self.is_loading or not self.all_photo_names:
             return
+        if self.loader_thread and self.loader_thread.isRunning():
+            return
         if self.current_loaded_count >= len(self.all_photo_names):
             self.lbl_status.setText(f"已加载全部 {len(self.all_photo_names)} 张照片与截屏")
             return
 
         self.is_loading = True
-        self.lbl_status.setText(f"正在加载更多相册内容 已呈现 {self.current_loaded_count} / {len(self.all_photo_names)}...")
-
         device_id = self.main_win.selected_device["id"] if self.main_win.selected_device else ""
-        self.loader_thread = PhotoLoaderThread(
-            device_id=device_id,
-            photo_names=self.all_photo_names,
-            start_idx=self.current_loaded_count,
-            page_size=self.page_size,
-            parent=self
-        )
-        self.loader_thread.batch_loaded.connect(self.on_batch_loaded)
-        self.loader_thread.start()
-
-    def on_batch_loaded(self, items: List[Dict], start_idx: int):
-        self.is_loading = False
-        device_id = self.main_win.selected_device["id"] if self.main_win.selected_device else ""
+        start_idx = self.current_loaded_count
+        target_names = self.all_photo_names[start_idx : start_idx + self.page_size]
         cols = self.calculate_cols()
 
-        for idx, p in enumerate(items):
+        # 1. 瞬间生成占位卡片或直接呈现已缓存缩略图，杜绝任何页面跳跃卡顿
+        from core.media_hub import THUMB_DIR
+        for idx, name in enumerate(target_names):
             global_idx = start_idx + idx
             r = global_idx // cols
             c = global_idx % cols
-            card = DraggablePhotoCard(p, device_id, self.main_win.preview_photo, self.grid_widget)
+            thumb_local = os.path.join(THUMB_DIR, f"thumb_{name}")
+            check_paths = [
+                f"/sdcard/DCIM/Camera/{name}",
+                f"/sdcard/DCIM/Screenshots/{name}",
+                f"/sdcard/Pictures/Screenshots/{name}",
+                f"/sdcard/Pictures/{name}"
+            ]
+            photo_item = {
+                "name": name,
+                "remote_paths": check_paths,
+                "thumb_local": thumb_local
+            }
+            card = DraggablePhotoCard(photo_item, device_id, self.main_win.preview_photo, self.grid_widget)
             self.grid_layout.addWidget(card, r, c)
             self.photo_cards.append(card)
 
-        self.current_loaded_count += len(items)
+        self.current_loaded_count += len(target_names)
+        self.lbl_status.setText(f"已呈现 {self.current_loaded_count} / {len(self.all_photo_names)} 张照片 • 继续向下滑动自动加载更多")
+
+        # 2. 异步线程并发下载未缓存的缩略图并平滑刷新卡片
+        self.loader_thread = PhotoLoaderThread(
+            device_id=device_id,
+            photo_names=self.all_photo_names,
+            start_idx=start_idx,
+            page_size=self.page_size,
+            parent=None
+        )
+        self.loader_thread.photo_ready.connect(self.on_photo_ready)
+        self.loader_thread.batch_finished.connect(self.on_batch_finished)
+        self.loader_thread.start()
+
+    def on_photo_ready(self, item: Dict, global_idx: int):
+        if 0 <= global_idx < len(self.photo_cards):
+            self.photo_cards[global_idx].update_thumbnail(item["thumb_local"])
+
+    def on_batch_finished(self):
+        self.is_loading = False
         if self.current_loaded_count >= len(self.all_photo_names):
             self.lbl_status.setText(f"已加载全部 {len(self.all_photo_names)} 张照片与截屏")
         else:
-            self.lbl_status.setText(f"已加载 {self.current_loaded_count} / {len(self.all_photo_names)} 张照片 • 继续向下滑动自动加载更多")
+            self.lbl_status.setText(f"已呈现 {self.current_loaded_count} / {len(self.all_photo_names)} 张照片 • 继续向下滑动自动加载更多")
 
     def on_scroll_changed(self, value: int):
         # Trigger next page when within 160px from the bottom
@@ -687,7 +767,7 @@ class PhotoGalleryInterface(ScrollArea):
 class FileTransferInterface(ScrollArea):
     """ 文件传输板块：集成手机内部存储全量文件浏览器 支持拖拽复制进目录 """
     def __init__(self, main_win, parent=None):
-        super().__init__(parent)
+        super().__init__(None)
         self.main_win = main_win
         self.setObjectName("fileTransferInterface")
         self.view = QWidget(self)
@@ -716,7 +796,7 @@ class FileTransferInterface(ScrollArea):
 # -------------------------------------------------------------------------
 class SettingsInterface(ScrollArea):
     def __init__(self, main_win, parent=None):
-        super().__init__(parent)
+        super().__init__(None)
         self.main_win = main_win
         self.setObjectName("settingsInterface")
         self.view = QWidget(self)
@@ -852,6 +932,8 @@ class SettingsInterface(ScrollArea):
 
     def save_config(self):
         cfg = self.get_config()
+        if hasattr(self.main_win, "notif_worker"):
+            self.main_win.notif_worker.set_enabled(cfg.get("notifications", True))
         try:
             with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
                 json.dump(cfg, f, indent=2, ensure_ascii=False)
@@ -886,7 +968,10 @@ class SettingsInterface(ScrollArea):
             self.sw_stay_awake.setChecked(cfg.get("stay_awake", True))
             self.sw_audio.setChecked(cfg.get("audio", True))
             self.sw_top.setChecked(cfg.get("always_on_top", True))
-            self.sw_notification.setChecked(cfg.get("notifications", True))
+            notif_en = cfg.get("notifications", True)
+            self.sw_notification.setChecked(notif_en)
+            if hasattr(self.main_win, "notif_worker"):
+                self.main_win.notif_worker.set_enabled(notif_en)
         except Exception:
             pass
 
@@ -912,17 +997,17 @@ class FluentMainWindow(FluentWindow):
         self.init_interfaces()
 
         # Background Device Scanner
-        self.scan_worker = DeviceScanWorker(self)
+        self.scan_worker = DeviceScanWorker(None)
         self.scan_worker.devices_updated.connect(self.on_devices_updated)
         self.scan_worker.mdns_updated.connect(self.on_mdns_updated)
         self.scan_worker.start()
 
         # Background Clipboard Sync Worker
-        self.clip_worker = ClipboardSyncWorker("", self)
+        self.clip_worker = ClipboardSyncWorker("", None)
         self.clip_worker.start()
 
         # Background Notification Worker
-        self.notif_worker = NotificationWorker("", self)
+        self.notif_worker = NotificationWorker("", None)
         self.notif_worker.notification_received.connect(self.on_notification_received)
         self.notif_worker.start()
 
@@ -1025,7 +1110,7 @@ class FluentMainWindow(FluentWindow):
 
     def on_notification_received(self, notif_data: Dict):
         cfg = self.settings_interface.get_config()
-        if not cfg.get("notifications", True):
+        if not cfg.get("notifications", True) or not self.notif_worker.enabled:
             return
 
         pkg = notif_data["pkg"]
@@ -1033,6 +1118,7 @@ class FluentMainWindow(FluentWindow):
         title = f"{app_name}" if app_name else "AirLink 手机通知"
         body = f"{notif_data['title']}: {notif_data['text']}" if notif_data["text"] else notif_data["title"]
 
+        # 仅触发单次系统原生 Toast，杜绝与应用内 InfoBar 叠加双重提醒
         try:
             import win11toast
             icon_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "cache", "icons", f"{pkg}.png")
@@ -1045,15 +1131,13 @@ class FluentMainWindow(FluentWindow):
                 toast_args["icon"] = icon_path
             win11toast.toast(**toast_args)
         except Exception:
-            pass
-
-        InfoBar.info(
-            title=f"手机通知 · {app_name}",
-            content=body,
-            parent=self,
-            position=InfoBarPosition.TOP_RIGHT,
-            duration=5000
-        )
+            InfoBar.info(
+                title=f"手机通知 · {app_name}",
+                content=body,
+                parent=self,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=4500
+            )
 
     def manual_refresh_devices(self):
         devices = AdbEngine.get_devices()

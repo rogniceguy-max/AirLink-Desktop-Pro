@@ -1,17 +1,11 @@
 import sys
 import os
 
-# Dynamic Path setup for bundled / standalone deployment
-if getattr(sys, 'frozen', False):
-    base_dir = os.path.dirname(sys.executable)
-    bin_dir = os.path.join(base_dir, 'bin')
-    if os.path.exists(bin_dir):
-        os.environ['PATH'] = bin_dir + os.pathsep + os.environ.get('PATH', '')
-else:
-    # Also check local bin directory if exists
-    local_bin = os.path.join(os.path.dirname(__file__), 'bin')
-    if os.path.exists(local_bin):
-        os.environ['PATH'] = local_bin + os.pathsep + os.environ.get('PATH', '')
+# Safe PATH setup without overriding Qt multimedia DLLs
+local_bin = os.path.join(os.path.dirname(__file__), 'bin')
+if os.path.exists(local_bin) and local_bin not in os.environ.get('PATH', ''):
+    os.environ['PATH'] = os.environ.get('PATH', '') + os.pathsep + local_bin
+
 
 from PyQt6.QtWidgets import QApplication
 from qfluentwidgets import setTheme, Theme

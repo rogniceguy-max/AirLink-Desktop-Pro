@@ -64,7 +64,6 @@ class AdbEngine:
                         model = cached.get("model", "")
                         android_ver = cached.get("android_ver", "")
                         if not ip: ip = cached.get("ip")
-                        latency_ms = 18
                     else:
                         t0 = time.time()
                         p_res = cls.run_cmd(["-s", device_id, "shell", "getprop ro.product.brand; getprop ro.product.model; getprop ro.build.version.release"], timeout=4)
@@ -90,14 +89,20 @@ class AdbEngine:
                             "ip": ip
                         }
 
-                    # Get Battery
+                    # Get Battery & Measure dynamic roundtrip latency
+                    t_ping0 = time.time()
                     b_res = cls.run_cmd(["-s", device_id, "shell", "dumpsys battery"], timeout=3)
+                    measured_lat = int((time.time() - t_ping0) * 1000)
+                    if measured_lat > 0:
+                        latency_ms = max(4, measured_lat)
+
                     if b_res.returncode == 0:
                         l_m = re.search(r"level:\s*(\d+)", b_res.stdout, re.I)
                         s_m = re.search(r"status:\s*(\d+)", b_res.stdout, re.I)
                         level = int(l_m.group(1)) if l_m else 100
                         is_charging = int(s_m.group(1)) in (2, 5) if s_m else False
                         battery = {"level": level, "charging": is_charging}
+
 
                 devices.append({
                     "id": device_id,
@@ -390,7 +395,7 @@ class DeviceScanWorker(QThread):
     mdns_updated = Signal(list)
 
     def __init__(self, parent=None):
-        super().__init__(parent)
+        super().__init__(None)
         self.running = True
         self._loop_count = 0
 
