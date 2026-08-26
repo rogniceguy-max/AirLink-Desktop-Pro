@@ -397,20 +397,34 @@ class DeviceScanWorker(QThread):
     def __init__(self, parent=None):
         super().__init__(None)
         self.running = True
+        self.paused = False
         self._loop_count = 0
+
+    def pause(self):
+        self.paused = True
+
+    def resume(self):
+        self.paused = False
 
     def run(self):
         while self.running:
+            if self.paused:
+                self.msleep(150)
+                continue
+
             devices = AdbEngine.get_devices()
-            self.devices_updated.emit(devices)
+            if not self.paused:
+                self.devices_updated.emit(devices)
 
             self._loop_count += 1
-            if self._loop_count % 2 == 0:
+            if self._loop_count % 2 == 0 and not self.paused:
                 mdns_devs = AdbEngine.scan_mdns_devices()
-                self.mdns_updated.emit(mdns_devs)
+                if not self.paused:
+                    self.mdns_updated.emit(mdns_devs)
 
             self.msleep(2500)
 
     def stop(self):
         self.running = False
         self.wait()
+

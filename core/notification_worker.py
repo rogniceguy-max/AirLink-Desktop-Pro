@@ -27,12 +27,19 @@ class NotificationWorker(QThread):
         self.device_id = device_id
         self.running = True
         self.enabled = True
+        self.paused = False
         self.seen_keys: Set[str] = set()
         self.notified_history: Dict[str, float] = {} # deduplication hash -> timestamp
         self.initialized = False
 
     def set_enabled(self, enabled: bool):
         self.enabled = enabled
+
+    def pause(self):
+        self.paused = True
+
+    def resume(self):
+        self.paused = False
 
     def update_device(self, device_id: str):
         if self.device_id != device_id:
@@ -43,9 +50,10 @@ class NotificationWorker(QThread):
 
     def run(self):
         while self.running:
-            if not self.device_id or not self.enabled:
-                self.msleep(1200)
+            if not self.device_id or not self.enabled or self.paused:
+                self.msleep(200)
                 continue
+
 
             try:
                 cmd = [ADB_BIN, "-s", self.device_id, "shell", "dumpsys notification --noredact"]

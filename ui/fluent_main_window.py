@@ -147,6 +147,8 @@ class SquareAppCard(QWidget):
         super().mousePressEvent(event)
 
 
+# In-Memory RAM Pixmap Cache for 120Hz liquid smooth scrolling
+_PHOTO_PIXMAP_CACHE: Dict[str, QPixmap] = {}
 # -------------------------------------------------------------------------
 # 3. Draggable Photo Card (支持点击直接大图预览 + 鼠标长按拖拽导出)
 # -------------------------------------------------------------------------
@@ -173,9 +175,13 @@ class DraggablePhotoCard(CardWidget):
         self.thumb_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.thumb_lbl.setStyleSheet("background-color: rgba(255, 255, 255, 0.05); border-radius: 8px;")
 
-        if os.path.exists(photo.get("thumb_local", "")) and os.path.getsize(photo["thumb_local"]) > 0:
-            pix = QPixmap(photo["thumb_local"])
-            self.thumb_lbl.setPixmap(pix.scaled(104, 104, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation))
+        thumb_path = photo.get("thumb_local", "")
+        if thumb_path in _PHOTO_PIXMAP_CACHE:
+            self.thumb_lbl.setPixmap(_PHOTO_PIXMAP_CACHE[thumb_path])
+        elif os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 0:
+            pix = QPixmap(thumb_path).scaled(104, 104, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+            _PHOTO_PIXMAP_CACHE[thumb_path] = pix
+            self.thumb_lbl.setPixmap(pix)
         else:
             self.thumb_lbl.setPixmap(FIF.PHOTO.icon(Theme.DARK).pixmap(36, 36))
 
@@ -191,9 +197,12 @@ class DraggablePhotoCard(CardWidget):
         layout.addWidget(name_lbl, alignment=Qt.AlignmentFlag.AlignCenter)
 
     def update_thumbnail(self, thumb_path: str):
-        if os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 0:
-            pix = QPixmap(thumb_path)
-            self.thumb_lbl.setPixmap(pix.scaled(104, 104, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation))
+        if thumb_path in _PHOTO_PIXMAP_CACHE:
+            self.thumb_lbl.setPixmap(_PHOTO_PIXMAP_CACHE[thumb_path])
+        elif os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 0:
+            pix = QPixmap(thumb_path).scaled(104, 104, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+            _PHOTO_PIXMAP_CACHE[thumb_path] = pix
+            self.thumb_lbl.setPixmap(pix)
 
     def mousePressEvent(self, event):
 
@@ -647,6 +656,10 @@ class PhotoGalleryInterface(ScrollArea):
 
         self.photo_cards: List[DraggablePhotoCard] = []
 
+        # 开启 Windows 11 原生平滑像素滚动
+        self.verticalScrollBar().setSingleStep(22)
+
+
         # Connect scrollbar for infinite scroll detection
         self.verticalScrollBar().valueChanged.connect(self.on_scroll_changed)
 
@@ -1010,6 +1023,35 @@ class FluentMainWindow(FluentWindow):
         self.notif_worker = NotificationWorker("", None)
         self.notif_worker.notification_received.connect(self.on_notification_received)
         self.notif_worker.start()
+
+    # -------------------------------------------------------------
+    # 拖拽态静默 (Dragging Suppression) 彻底消除鼠标移动窗口时的一切偶发卡顿
+    # -------------------------------------------------------------
+    def nativeEvent(self, event_type, message):
+        try:
+            if event_type == b"windows_generic_MSG":
+                import ctypes
+                from ctypes import wintypes
+                msg = wintypes.MSG.from_address(int(message))
+                if msg.message == 0x0231: # WM_ENTERSIZEMOVE
+                    self.on_window_drag_started()
+                elif msg.message == 0x0232: # WM_EXITSIZEMOVE
+                    self.on_window_drag_ended()
+        except Exception:
+            pass
+        return super().nativeEvent(event_type, message)
+
+    def on_window_drag_started(self):
+        if hasattr(self, "scan_worker"):
+            self.scan_worker.pause()
+        if hasattr(self, "notif_worker"):
+            self.notif_worker.pause()
+
+    def on_window_drag_ended(self):
+        if hasattr(self, "scan_worker"):
+            self.scan_worker.resume()
+        if hasattr(self, "notif_worker"):
+            self.notif_worker.resume()
 
     def init_interfaces(self):
         # 1. Workspace
