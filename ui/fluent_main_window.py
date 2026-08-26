@@ -6,7 +6,7 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QGridLayout, QFrame, QSizePolicy, QApplication, QFileDialog
 )
-from PyQt6.QtCore import Qt, QSize, QPoint, QMimeData, QUrl, QTimer
+from PyQt6.QtCore import Qt, QSize, QPoint, QMimeData, QUrl, QTimer, QThread, pyqtSignal as Signal
 from PyQt6.QtGui import QDragEnterEvent, QDropEvent, QIcon, QPixmap, QCursor, QDrag
 
 from qfluentwidgets import (
@@ -23,7 +23,11 @@ from core.icon_extractor import IconExtractor
 from core.media_hub import MediaHub
 from core.clipboard_sync import ClipboardSyncWorker
 from core.notification_worker import NotificationWorker
+from core.file_manager import FileManager
 from ui.fluent_pair_dialog import FluentPairDialog
+from ui.fluent_photo_preview import PhotoPreviewDialog
+from ui.fluent_file_explorer import FileExplorerWidget
+from ui.fluent_tablet_dialog import TabletAppPickerDialog
 
 SUBTITLE_COLOR = "rgba(255, 255, 255, 0.6)"
 SETTINGS_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "cache", "settings.json")
@@ -521,10 +525,26 @@ class AppHubInterface(ScrollArea):
 
 
 # -------------------------------------------------------------------------
-# 6. Dedicated Photo Gallery Interface (板块 1: 手机相册 全量大图网格 + 点击即看)
+# 6. Dedicated Photo Gallery Interface (沉浸式无限滚动瀑布流 零多余标题 零括号)
 # -------------------------------------------------------------------------
+class PhotoLoaderThread(QThread):
+    """ 异步批量拉取照片缩略图线程 彻底杜绝 UI 卡顿 """
+    batch_loaded = Signal(list, int) # items, start_idx
+
+    def __init__(self, device_id: str, photo_names: List[str], start_idx: int, page_size: int = 24, parent=None):
+        super().__init__(parent)
+        self.device_id = device_id
+        self.photo_names = photo_names
+        self.start_idx = start_idx
+        self.page_size = page_size
+
+    def run(self):
+        items = MediaHub.get_photo_items_page(self.device_id, self.photo_names, self.start_idx, self.page_size)
+        self.batch_loaded.emit(items, self.start_idx)
+
+
 class PhotoGalleryInterface(ScrollArea):
-    """ 手机相册板块：全景瀑布流浏览 + 点击直接全屏大图预览 + 长按拖拽导出 """
+    """ 手机相册板块：单一纯净大标题、无限滚动触底自动加载更多、即点即看高清大图 """
     def __init__(self, main_win, parent=None):
         super().__init__(parent)
         self.main_win = main_win
@@ -534,11 +554,17 @@ class PhotoGalleryInterface(ScrollArea):
         self.setWidgetResizable(True)
         self.enableTransparentBackground()
 
+        self.all_photo_names: List[str] = []
+        self.current_loaded_count = 0
+        self.page_size = 24
+        self.is_loading = False
+        self.loader_thread: Optional[PhotoLoaderThread] = None
+
         self.layout = QVBoxLayout(self.view)
         self.layout.setContentsMargins(28, 20, 28, 20)
         self.layout.setSpacing(16)
 
-        # Header
+        # 唯一的大标题栏（去除内部多余重复标题）
         header_row = QHBoxLayout()
         title_box = create_page_header("手机相册", "浏览手机照片与截屏 点击直接查看高清大图 支持拖拽导出", self.view)
         header_row.addLayout(title_box)
@@ -546,82 +572,120 @@ class PhotoGalleryInterface(ScrollArea):
         header_row.addStretch()
 
         self.btn_refresh = PushButton("刷新相册", self.view, FIF.SYNC)
-        self.btn_refresh.clicked.connect(self.main_win.load_recent_photos)
+        self.btn_refresh.clicked.connect(self.main_win.load_all_photos)
         header_row.addWidget(self.btn_refresh)
 
         self.layout.addLayout(header_row)
 
-        # Photos Grid Card
-        self.grid_card = CardWidget(self.view)
-        self.grid_card_layout = QVBoxLayout(self.grid_card)
-        self.grid_card_layout.setContentsMargins(18, 16, 18, 16)
-        self.grid_card_layout.setSpacing(14)
+        # Photo Grid Directly in View (纯粹无内层嵌套标题)
+        self.grid_widget = QWidget(self.view)
+        self.grid_layout = QGridLayout(self.grid_widget)
+        self.grid_layout.setContentsMargins(0, 0, 0, 0)
+        self.grid_layout.setHorizontalSpacing(14)
+        self.grid_layout.setVerticalSpacing(14)
+        self.grid_layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self.layout.addWidget(self.grid_widget)
 
-        card_top = QHBoxLayout()
-        card_text = QVBoxLayout()
-        card_text.setSpacing(2)
-        p_title = SubtitleLabel("全部相册与截屏", self.grid_card)
-        p_desc = CaptionLabel("点击任意照片即刻大图预览 也可直接按住拖拽至电脑桌面或聊天窗口", self.grid_card)
-        p_desc.setStyleSheet(f"font-size: 12px; color: {SUBTITLE_COLOR};")
-        card_text.addWidget(p_title)
-        card_text.addWidget(p_desc)
-        card_top.addLayout(card_text)
-        card_top.addStretch()
-        self.grid_card_layout.addLayout(card_top)
-
-        # Inner Grid
-        self.photo_grid_widget = QWidget(self.grid_card)
-        self.photo_grid_layout = QGridLayout(self.photo_grid_widget)
-        self.photo_grid_layout.setContentsMargins(0, 0, 0, 0)
-        self.photo_grid_layout.setHorizontalSpacing(14)
-        self.photo_grid_layout.setVerticalSpacing(14)
-        self.photo_grid_layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-        self.grid_card_layout.addWidget(self.photo_grid_widget)
-
-        self.layout.addWidget(self.grid_card)
-        self.layout.addStretch()
+        # Bottom Status Indicator
+        self.lbl_status = CaptionLabel("正在索引相册内容...", self.view)
+        self.lbl_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_status.setStyleSheet(f"font-size: 12px; color: {SUBTITLE_COLOR}; padding: 12px 0;")
+        self.layout.addWidget(self.lbl_status)
 
         self.photo_cards: List[DraggablePhotoCard] = []
 
-    def update_photos(self, photos: List[Dict]):
-        while self.photo_grid_layout.count():
-            item = self.photo_grid_layout.takeAt(0)
+        # Connect scrollbar for infinite scroll detection
+        self.verticalScrollBar().valueChanged.connect(self.on_scroll_changed)
+
+    def calculate_cols(self) -> int:
+        w = self.viewport().width()
+        if w < 500:
+            w = max(600, self.main_win.width() - 240)
+        return max(4, (w - 20) // 132)
+
+    def reset_and_index(self, photo_names: List[str]):
+        """ 重置并开始从第 0 页加载 """
+        self.all_photo_names = photo_names
+        self.current_loaded_count = 0
+        self.is_loading = False
+
+        while self.grid_layout.count():
+            item = self.grid_layout.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
         self.photo_cards.clear()
 
-        if not photos:
-            lbl = CaptionLabel("暂无相册记录 请先连接设备并点击右上角刷新", self.grid_card)
-            lbl.setStyleSheet(f"font-size: 12px; color: {SUBTITLE_COLOR};")
-            self.photo_grid_layout.addWidget(lbl, 0, 0)
+        if not photo_names:
+            self.lbl_status.setText("暂无相册记录 请先连接设备并点击右上角刷新")
             return
+
+        self.load_next_page()
+
+    def load_next_page(self):
+        if self.is_loading or not self.all_photo_names:
+            return
+        if self.current_loaded_count >= len(self.all_photo_names):
+            self.lbl_status.setText(f"已加载全部 {len(self.all_photo_names)} 张照片与截屏")
+            return
+
+        self.is_loading = True
+        self.lbl_status.setText(f"正在加载更多相册内容 已呈现 {self.current_loaded_count} / {len(self.all_photo_names)}...")
 
         device_id = self.main_win.selected_device["id"] if self.main_win.selected_device else ""
-        cols = max(4, (self.width() - 80) // 132)
+        self.loader_thread = PhotoLoaderThread(
+            device_id=device_id,
+            photo_names=self.all_photo_names,
+            start_idx=self.current_loaded_count,
+            page_size=self.page_size,
+            parent=self
+        )
+        self.loader_thread.batch_loaded.connect(self.on_batch_loaded)
+        self.loader_thread.start()
 
-        for idx, p in enumerate(photos):
-            r = idx // cols
-            c = idx % cols
-            card = DraggablePhotoCard(p, device_id, self.main_win.preview_photo, self.photo_grid_widget)
-            self.photo_grid_layout.addWidget(card, r, c)
+    def on_batch_loaded(self, items: List[Dict], start_idx: int):
+        self.is_loading = False
+        device_id = self.main_win.selected_device["id"] if self.main_win.selected_device else ""
+        cols = self.calculate_cols()
+
+        for idx, p in enumerate(items):
+            global_idx = start_idx + idx
+            r = global_idx // cols
+            c = global_idx % cols
+            card = DraggablePhotoCard(p, device_id, self.main_win.preview_photo, self.grid_widget)
+            self.grid_layout.addWidget(card, r, c)
             self.photo_cards.append(card)
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
+        self.current_loaded_count += len(items)
+        if self.current_loaded_count >= len(self.all_photo_names):
+            self.lbl_status.setText(f"已加载全部 {len(self.all_photo_names)} 张照片与截屏")
+        else:
+            self.lbl_status.setText(f"已加载 {self.current_loaded_count} / {len(self.all_photo_names)} 张照片 • 继续向下滑动自动加载更多")
+
+    def on_scroll_changed(self, value: int):
+        # Trigger next page when within 160px from the bottom
+        scrollbar = self.verticalScrollBar()
+        if scrollbar.maximum() > 0 and value >= scrollbar.maximum() - 160:
+            self.load_next_page()
+
+    def reflow_grid(self):
         if not self.photo_cards:
             return
-        cols = max(4, (self.width() - 80) // 132)
+        cols = self.calculate_cols()
         for idx, card in enumerate(self.photo_cards):
             r = idx // cols
             c = idx % cols
-            self.photo_grid_layout.addWidget(card, r, c)
+            self.grid_layout.addWidget(card, r, c)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.reflow_grid()
 
 
 # -------------------------------------------------------------------------
-# 7. Dedicated File Transfer Interface (板块 2: 文件传输 电脑手机互传与应用安装)
+# 7. Dedicated File Transfer Interface (全量文件目录浏览器 + 拖拽复制进手机)
 # -------------------------------------------------------------------------
 class FileTransferInterface(ScrollArea):
-    """ 文件传输板块：文件互传中转站 + 安装应用包 + 存储目录速达 """
+    """ 文件传输板块：集成手机内部存储全量文件浏览器 支持拖拽复制进目录 """
     def __init__(self, main_win, parent=None):
         super().__init__(parent)
         self.main_win = main_win
@@ -636,64 +700,15 @@ class FileTransferInterface(ScrollArea):
         self.layout.setSpacing(16)
 
         # Header
-        header_box = create_page_header("文件传输", "电脑与手机极速互传文件 浏览内部存储并支持批量安装应用", self.view)
+        header_box = create_page_header("文件传输", "电脑与手机极速互传文件 浏览内部存储并支持拖拽上传与下载", self.view)
         self.layout.addLayout(header_box)
 
-        # Section 1: Drag & Drop Zone Card
-        self.drop_card = CardWidget(self.view)
-        drop_layout = QVBoxLayout(self.drop_card)
-        drop_layout.setContentsMargins(24, 28, 24, 28)
-        drop_layout.setSpacing(16)
-        drop_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # File Explorer Component
+        self.explorer = FileExplorerWidget(self.main_win, self.view)
+        self.layout.addWidget(self.explorer, stretch=1)
 
-        icon_lbl = QLabel(self.drop_card)
-        icon_lbl.setPixmap(FIF.FOLDER.icon(Theme.DARK).pixmap(52, 52))
-        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        drop_layout.addWidget(icon_lbl)
-
-        d_title = SubtitleLabel("双向传输中转站", self.drop_card)
-        d_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        d_desc = CaptionLabel("拖入电脑文件或安装包 自动极速推送到手机下载目录", self.drop_card)
-        d_desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        d_desc.setStyleSheet(f"font-size: 13px; color: {SUBTITLE_COLOR};")
-        drop_layout.addWidget(d_title)
-        drop_layout.addWidget(d_desc)
-
-        # Buttons Row
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(14)
-        btn_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-        self.btn_send_files = PrimaryPushButton("发送文件到手机", self.drop_card, FIF.DOCUMENT)
-        self.btn_send_files.setFixedHeight(38)
-        self.btn_send_files.clicked.connect(self.main_win.choose_files_to_send)
-        btn_row.addWidget(self.btn_send_files)
-
-        self.btn_install_apk = PushButton("安装应用到手机", self.drop_card, FIF.APPLICATION)
-        self.btn_install_apk.setFixedHeight(38)
-        self.btn_install_apk.clicked.connect(self.main_win.choose_apk_to_install)
-        btn_row.addWidget(self.btn_install_apk)
-
-        drop_layout.addLayout(btn_row)
-        self.layout.addWidget(self.drop_card)
-
-        # Section 2: Instructions Card
-        info_card = CardWidget(self.view)
-        info_layout = QVBoxLayout(info_card)
-        info_layout.setContentsMargins(18, 16, 18, 16)
-        info_layout.setSpacing(8)
-
-        i_title = SubtitleLabel("传输目录说明", info_card)
-        i_desc1 = CaptionLabel("• 电脑传输到手机的文件默认保存在: /sdcard/Download/", info_card)
-        i_desc1.setStyleSheet(f"font-size: 12px; color: {SUBTITLE_COLOR};")
-        i_desc2 = CaptionLabel("• APK 安装包拖入后会自动在手机后台执行免确认安装", info_card)
-        i_desc2.setStyleSheet(f"font-size: 12px; color: {SUBTITLE_COLOR};")
-        info_layout.addWidget(i_title)
-        info_layout.addWidget(i_desc1)
-        info_layout.addWidget(i_desc2)
-
-        self.layout.addWidget(info_card)
-        self.layout.addStretch()
+    def update_device(self, device_id: str):
+        self.explorer.set_device_id(device_id)
 
 
 # -------------------------------------------------------------------------
@@ -877,7 +892,7 @@ class SettingsInterface(ScrollArea):
 
 
 # -------------------------------------------------------------------------
-# 9. Main Window: FluentWindow (拆分相册与文件两个独立板块 零括号)
+# 9. Main Window: FluentWindow
 # -------------------------------------------------------------------------
 class FluentMainWindow(FluentWindow):
     def __init__(self):
@@ -924,7 +939,7 @@ class FluentMainWindow(FluentWindow):
         self.photo_gallery_interface = PhotoGalleryInterface(self, self)
         self.addSubInterface(self.photo_gallery_interface, FIF.PHOTO, "手机相册", NavigationItemPosition.TOP)
 
-        # 4. Dedicated File Transfer
+        # 4. Dedicated File Transfer with Full Android File Explorer
         self.file_transfer_interface = FileTransferInterface(self, self)
         self.addSubInterface(self.file_transfer_interface, FIF.FOLDER, "文件传输", NavigationItemPosition.TOP)
 
@@ -950,6 +965,7 @@ class FluentMainWindow(FluentWindow):
         if not devices:
             self.selected_device = None
             self.workspace_interface.update_device_info(None)
+            self.file_transfer_interface.update_device("")
             self.clip_worker.update_device("")
             self.notif_worker.update_device("")
             return
@@ -961,12 +977,13 @@ class FluentMainWindow(FluentWindow):
         self.selected_device = target
         self.clip_worker.update_device(target["id"])
         self.notif_worker.update_device(target["id"])
+        self.file_transfer_interface.update_device(target["id"])
 
         self.workspace_interface.update_device_info(target)
 
         if need_load:
             self.load_installed_apps()
-            self.load_recent_photos()
+            self.load_all_photos()
 
     def on_device_combobox_changed(self, idx: int):
         if idx < 0 or idx >= len(self.devices):
@@ -975,9 +992,10 @@ class FluentMainWindow(FluentWindow):
         self.selected_device = target
         self.clip_worker.update_device(target["id"])
         self.notif_worker.update_device(target["id"])
+        self.file_transfer_interface.update_device(target["id"])
         self.workspace_interface.update_device_info(target)
         self.load_installed_apps()
-        self.load_recent_photos()
+        self.load_all_photos()
 
     def on_mdns_updated(self, discovered_list: List[Dict]):
         self.discovered_mdns_devices = discovered_list
@@ -1075,7 +1093,7 @@ class FluentMainWindow(FluentWindow):
         ok, msg = MediaHub.take_screenshot_to_desktop(self.selected_device["id"])
         if ok:
             InfoBar.success("截屏成功", msg, parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3000)
-            self.load_recent_photos()
+            self.load_all_photos()
         else:
             InfoBar.error("截屏失败", msg, parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3000)
 
@@ -1085,12 +1103,12 @@ class FluentMainWindow(FluentWindow):
         InfoBar.info("旋转", "已向手机发送屏幕旋转指令", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=2000)
 
     # -------------------------------------------------------------
-    # Photo Gallery & Direct Preview
+    # Photo Gallery & Direct Preview with Infinite Scroll
     # -------------------------------------------------------------
-    def load_recent_photos(self):
+    def load_all_photos(self):
         if not self.selected_device: return
-        photos = MediaHub.get_recent_photos(self.selected_device["id"], limit=36)
-        self.photo_gallery_interface.update_photos(photos)
+        photo_names = MediaHub.get_all_photo_names(self.selected_device["id"])
+        self.photo_gallery_interface.reset_and_index(photo_names)
 
     def preview_photo(self, photo: Dict):
         """ 即点即看：拉取高清大图并直接弹出沉浸式大图灯箱预览 """
@@ -1101,40 +1119,8 @@ class FluentMainWindow(FluentWindow):
             InfoBar.error("预览失败", "未能从手机提取该照片原图", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=2500)
             return
 
-        from ui.fluent_photo_preview import PhotoPreviewDialog
         dlg = PhotoPreviewDialog(local_path, photo["name"], dev_id, photo["remote_paths"], self)
         dlg.exec()
-
-    # -------------------------------------------------------------
-    # File Transfer
-    # -------------------------------------------------------------
-    def choose_files_to_send(self):
-        if not self.selected_device:
-            InfoBar.warning("提示", "请先连接一台设备", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=2500)
-            return
-        files, _ = QFileDialog.getOpenFileNames(self, "选择要发送到手机的文件", "", "所有文件 (*.*)")
-        if not files: return
-
-        count = 0
-        for f in files:
-            ok, _ = AdbEngine.push_file(self.selected_device["id"], f)
-            if ok: count += 1
-        InfoBar.success("传输完成", f"已成功向手机推送 {count} 个文件", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3000)
-
-    def choose_apk_to_install(self):
-        if not self.selected_device:
-            InfoBar.warning("提示", "请先连接一台设备", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=2500)
-            return
-        files, _ = QFileDialog.getOpenFileNames(self, "选择要安装到手机的 APK 文件", "", "APK 安装包 (*.apk)")
-        if not files: return
-
-        for f in files:
-            ok, msg = AdbEngine.install_apk(self.selected_device["id"], f)
-            if ok:
-                InfoBar.success("安装成功", f"应用已成功安装至手机: {os.path.basename(f)}", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3500)
-            else:
-                InfoBar.error("安装失败", msg, parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3500)
-        self.load_installed_apps()
 
     # -------------------------------------------------------------
     # App Hub
@@ -1167,24 +1153,47 @@ class FluentMainWindow(FluentWindow):
         InfoBar.success("已启动", "主屏物理息屏协同已呈现 窗口内直接打字", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3500)
 
     def launch_desktop_mode(self):
+        """ 平板与桌面模式：弹出应用选择器，防止空白虚拟副屏 """
         if not self.selected_device:
             InfoBar.warning("提示", "请先连接一台设备", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=2500)
             return
 
-        cfg = self.settings_interface.get_config()
-        desktop_res = "1920x1080/240"
-        self.session_mgr.start_session(
-            device_id=self.selected_device["id"],
-            mode="desktop",
-            turn_screen_off=False,
-            stay_awake=cfg["stay_awake"],
-            audio=cfg["audio"],
-            bitrate=cfg["bitrate"],
-            max_fps=cfg["max_fps"],
-            new_display=desktop_res,
-            always_on_top=cfg["always_on_top"]
-        )
-        InfoBar.success("已启动", "平板与电脑桌面横屏协同工作台已开启", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3500)
+        if not self.installed_apps:
+            self.installed_apps = AdbEngine.get_installed_apps(self.selected_device["id"])
+
+        dlg = TabletAppPickerDialog(self.selected_device["id"], self.installed_apps, self)
+        if dlg.exec():
+            cfg = self.settings_interface.get_config()
+            if dlg.is_main_screen_landscape:
+                # 镜像主屏横屏旋转模式
+                self.session_mgr.start_session(
+                    device_id=self.selected_device["id"],
+                    mode="mirror",
+                    turn_screen_off=False,
+                    stay_awake=cfg["stay_awake"],
+                    audio=cfg["audio"],
+                    bitrate=cfg["bitrate"],
+                    max_fps=cfg["max_fps"],
+                    always_on_top=cfg["always_on_top"]
+                )
+                InfoBar.success("已启动", "主屏横屏协同已开启", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3500)
+            elif dlg.selected_pkg:
+                # 在 1080P 高清宽屏副屏中启动目标应用
+                desktop_res = "1920x1080/240"
+                self.session_mgr.start_session(
+                    device_id=self.selected_device["id"],
+                    mode="desktop",
+                    turn_screen_off=False,
+                    stay_awake=cfg["stay_awake"],
+                    audio=cfg["audio"],
+                    bitrate=cfg["bitrate"],
+                    max_fps=cfg["max_fps"],
+                    new_display=desktop_res,
+                    target_app=dlg.selected_pkg,
+                    app_name=dlg.selected_name,
+                    always_on_top=cfg["always_on_top"]
+                )
+                InfoBar.success("已启动", f"{dlg.selected_name} 平板大屏模式协同已开启", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3500)
 
     def launch_app_window(self, app: Dict):
         if not self.selected_device:
@@ -1221,15 +1230,17 @@ class FluentMainWindow(FluentWindow):
 
         urls = event.mimeData().urls()
         count = len(urls)
+        dest_dir = self.file_transfer_interface.explorer.current_path or "/sdcard/Download"
         for u in urls:
             local_path = u.toLocalFile()
             if os.path.exists(local_path):
                 if local_path.lower().endswith(".apk"):
                     ok, msg = AdbEngine.install_apk(self.selected_device["id"], local_path)
                 else:
-                    ok, msg = AdbEngine.push_file(self.selected_device["id"], local_path)
+                    ok, msg = FileManager.push_file(self.selected_device["id"], local_path, dest_dir)
 
-        InfoBar.success("传输完成", f"已成功向手机推送 {count} 个文件", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3000)
+        InfoBar.success("传输完成", f"已成功向手机推送 {count} 个文件至 {dest_dir}", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3000)
+        self.file_transfer_interface.explorer.refresh()
 
     def closeEvent(self, event):
         try:

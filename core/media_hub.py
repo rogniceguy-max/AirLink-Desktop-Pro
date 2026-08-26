@@ -62,41 +62,49 @@ class MediaHub:
 
 
     @classmethod
-    def get_recent_photos(cls, device_id: str, limit: int = 36) -> List[Dict]:
+    def get_all_photo_names(cls, device_id: str) -> List[str]:
+        """ 获取手机相册中所有照片与截屏的名称列表 按时间倒序排列 """
         target_flag = ["-s", device_id] if device_id else []
-        
-        # Query recent images from DCIM/Camera and DCIM/Screenshots
-        cmd = [ADB_BIN] + target_flag + ["shell", "ls -t /sdcard/DCIM/Camera/ /sdcard/DCIM/Screenshots/ /sdcard/Pictures/Screenshots/ 2>/dev/null | head -n 60"]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
-        
-        if res.returncode != 0 or not res.stdout.strip():
+        cmd = [ADB_BIN] + target_flag + ["shell", "ls -t /sdcard/DCIM/Camera/ /sdcard/DCIM/Screenshots/ /sdcard/Pictures/Screenshots/ /sdcard/Pictures/"]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=8, creationflags=subprocess.CREATE_NO_WINDOW)
+        if not res.stdout or not res.stdout.strip():
             return []
 
+
+        names = []
+        for l in res.stdout.splitlines():
+            name = l.strip()
+            if any(name.lower().endswith(ext) for ext in [".jpg", ".jpeg", ".png", ".webp"]):
+                if name not in names:
+                    names.append(name)
+        return names
+
+    @classmethod
+    def get_photo_items_page(cls, device_id: str, photo_names: List[str], start_idx: int, page_size: int = 24) -> List[Dict]:
+        """ 按分页批量获取指定范围内的照片缩略图与完整路径 """
+        target_names = photo_names[start_idx : start_idx + page_size]
+        if not target_names:
+            return []
+
+        target_flag = ["-s", device_id] if device_id else []
         photo_list = []
-        lines = [l.strip() for l in res.stdout.splitlines() if l.strip()]
-        
-        for name in lines:
-            if not any(name.lower().endswith(ext) for ext in [".jpg", ".jpeg", ".png", ".webp"]):
-                continue
-            
-            # Find full remote path
+
+        for name in target_names:
             check_paths = [
                 f"/sdcard/DCIM/Camera/{name}",
                 f"/sdcard/DCIM/Screenshots/{name}",
-                f"/sdcard/Pictures/Screenshots/{name}"
+                f"/sdcard/Pictures/Screenshots/{name}",
+                f"/sdcard/Pictures/{name}"
             ]
-            
             thumb_local = os.path.join(THUMB_DIR, f"thumb_{name}")
-            
-            # Pull thumbnail if not cached
+
             if not os.path.exists(thumb_local) or os.path.getsize(thumb_local) == 0:
                 for rp in check_paths:
                     pull_res = subprocess.run(
                         [ADB_BIN] + target_flag + ["pull", rp, thumb_local],
-                        capture_output=True, timeout=6, creationflags=subprocess.CREATE_NO_WINDOW
+                        capture_output=True, timeout=4, creationflags=subprocess.CREATE_NO_WINDOW
                     )
                     if pull_res.returncode == 0 and os.path.exists(thumb_local):
-                        # Downsample using PIL to keep memory and UI light
                         try:
                             from PIL import Image
                             with Image.open(thumb_local) as img:
@@ -112,10 +120,13 @@ class MediaHub:
                 "thumb_local": thumb_local
             })
 
-            if len(photo_list) >= limit:
-                break
-
         return photo_list
+
+    @classmethod
+    def get_recent_photos(cls, device_id: str, limit: int = 36) -> List[Dict]:
+        all_names = cls.get_all_photo_names(device_id)
+        return cls.get_photo_items_page(device_id, all_names, 0, limit)
+
 
     @classmethod
     def pull_photo_to_desktop(cls, device_id: str, remote_paths: List[str], filename: str) -> Tuple[bool, str]:
