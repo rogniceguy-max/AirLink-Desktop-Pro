@@ -1019,8 +1019,9 @@ class FluentMainWindow(FluentWindow):
         self.clip_worker = ClipboardSyncWorker("", None)
         self.clip_worker.start()
 
-        # Background Notification Worker
+        # Background Notification Worker (严格同步偏好设置开闭状态)
         self.notif_worker = NotificationWorker("", None)
+        self.notif_worker.set_enabled(self.settings_interface.sw_notification.isChecked())
         self.notif_worker.notification_received.connect(self.on_notification_received)
         self.notif_worker.start()
 
@@ -1151,8 +1152,7 @@ class FluentMainWindow(FluentWindow):
             InfoBar.error("直连失败", msg, parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3500)
 
     def on_notification_received(self, notif_data: Dict):
-        cfg = self.settings_interface.get_config()
-        if not cfg.get("notifications", True) or not self.notif_worker.enabled:
+        if not self.settings_interface.sw_notification.isChecked() or not getattr(self.notif_worker, "enabled", False):
             return
 
         pkg = notif_data["pkg"]
