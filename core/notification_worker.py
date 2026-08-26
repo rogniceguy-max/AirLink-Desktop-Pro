@@ -56,10 +56,10 @@ class NotificationWorker(QThread):
             self.notified_history.clear()
 
     def pause(self):
-        self.paused = True
+        pass
 
     def resume(self):
-        self.paused = False
+        pass
 
     def update_device(self, device_id: str):
         if self.device_id != device_id:
@@ -70,9 +70,9 @@ class NotificationWorker(QThread):
 
     def run(self):
         while self.running:
-            # 严格双重门禁：未连接设备、设置未开启或拖拽暂停时，彻底休眠
-            if not self.device_id or not self.enabled or self.paused:
-                self.msleep(1500)
+            # 严格双重门禁：未连接设备或设置未开启时，彻底休眠
+            if not self.device_id or not self.enabled:
+                self.msleep(2000)
                 continue
 
             try:
@@ -87,17 +87,18 @@ class NotificationWorker(QThread):
                     creationflags=subprocess.CREATE_NO_WINDOW
                 )
 
-                if res.returncode == 0 and res.stdout and self.enabled and not self.paused:
+                if res.returncode == 0 and res.stdout and self.enabled:
                     self._parse_notifications(res.stdout)
 
             except Exception:
                 pass
 
-            self.msleep(2500)
+            self.msleep(4000)
 
     def _parse_notifications(self, stdout: str):
-        if not self.enabled or self.paused:
+        if not self.enabled:
             return
+
 
         records = stdout.split("NotificationRecord(")
         current_keys = set()

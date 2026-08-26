@@ -418,6 +418,62 @@ class WorkspaceInterface(ScrollArea):
 
 
 # -------------------------------------------------------------------------
+
+# -------------------------------------------------------------------------
+# 4.5 Asynchronous Loaders (0 主线程阻塞异步并发加载管线)
+# -------------------------------------------------------------------------
+class AppLoaderThread(QThread):
+    """ 后台异步获取已安装应用列表并在后台预热图标 杜绝阻塞 GUI 主线程 """
+    apps_loaded = Signal(list)
+
+    def __init__(self, device_id: str, parent=None):
+        super().__init__(None)
+        self.device_id = device_id
+        self._is_stopped = False
+
+    def stop(self):
+        self._is_stopped = True
+
+    def run(self):
+        if not self.device_id or self._is_stopped:
+            self.apps_loaded.emit([])
+            return
+        apps = AdbEngine.get_installed_apps(self.device_id)
+        if self._is_stopped:
+            return
+        # 在后台异步线程中预热图标，主线程取用时 0 毫秒
+        for app in apps:
+            if self._is_stopped:
+                break
+            try:
+                IconExtractor.get_app_icon(self.device_id, app["pkg"])
+            except Exception:
+                pass
+        if not self._is_stopped:
+            self.apps_loaded.emit(apps)
+
+
+class PhotoIndexerThread(QThread):
+    """ 后台异步索引手机全量相册与截屏列表线程 杜绝阻塞 GUI 主线程 """
+    photos_indexed = Signal(list)
+
+    def __init__(self, device_id: str, parent=None):
+        super().__init__(None)
+        self.device_id = device_id
+        self._is_stopped = False
+
+    def stop(self):
+        self._is_stopped = True
+
+    def run(self):
+        if not self.device_id or self._is_stopped:
+            self.photos_indexed.emit([])
+            return
+        names = MediaHub.get_all_photo_names(self.device_id)
+        if not self._is_stopped:
+            self.photos_indexed.emit(names)
+
+
 # 5. App Hub Interface (应用中心：原装图标 + 响应式密集自适应网格)
 # -------------------------------------------------------------------------
 class AppHubInterface(ScrollArea):
@@ -471,6 +527,21 @@ class AppHubInterface(ScrollArea):
         if w < 500:
             w = max(600, self.main_win.width() - 240)
         return max(6, (w - 20) // 108)
+
+    def show_loading(self):
+        while self.grid_layout.count():
+            item = self.grid_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self.app_cards.clear()
+        
+        loading_card = SimpleCardWidget(self.grid_widget)
+        l_layout = QVBoxLayout(loading_card)
+        l_layout.setContentsMargins(20, 40, 20, 40)
+        l_lbl = SubtitleLabel("正在快速同步已安装应用列表与原生图标...", loading_card)
+        l_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        l_layout.addWidget(l_lbl)
+        self.grid_layout.addWidget(loading_card, 0, 0)
 
     def render_apps(self, apps: List[Dict]):
         while self.grid_layout.count():
@@ -567,13 +638,22 @@ class PhotoLoaderThread(QThread):
             if self._is_stopped:
                 break
             global_idx = self.start_idx + rel_idx
-            check_paths = [
-                f"/sdcard/DCIM/Camera/{name}",
-                f"/sdcard/DCIM/Screenshots/{name}",
-                f"/sdcard/Pictures/Screenshots/{name}",
-                f"/sdcard/Pictures/{name}"
-            ]
+            if "screenshot" in name.lower():
+                check_paths = [
+                    f"/sdcard/DCIM/Screenshots/{name}",
+                    f"/sdcard/Pictures/Screenshots/{name}",
+                    f"/sdcard/DCIM/Camera/{name}",
+                    f"/sdcard/Pictures/{name}"
+                ]
+            else:
+                check_paths = [
+                    f"/sdcard/DCIM/Camera/{name}",
+                    f"/sdcard/Pictures/{name}",
+                    f"/sdcard/DCIM/Screenshots/{name}",
+                    f"/sdcard/Pictures/Screenshots/{name}"
+                ]
             thumb_local = os.path.join(THUMB_DIR, f"thumb_{name}")
+
 
             if not os.path.exists(thumb_local) or os.path.getsize(thumb_local) == 0:
                 for rp in check_paths:
@@ -1005,6 +1085,9 @@ class FluentMainWindow(FluentWindow):
         self.selected_device: Optional[Dict] = None
         self.installed_apps: List[Dict] = []
         self.discovered_mdns_devices: List[Dict] = []
+        self._loaded_device_id: Optional[str] = None
+        self.app_loader_thread: Optional[AppLoaderThread] = None
+        self.photo_indexer_thread: Optional[PhotoIndexerThread] = None
 
         self.setAcceptDrops(True)
         self.init_interfaces()
@@ -1025,34 +1108,23 @@ class FluentMainWindow(FluentWindow):
         self.notif_worker.notification_received.connect(self.on_notification_received)
         self.notif_worker.start()
 
-    # -------------------------------------------------------------
-    # 拖拽态静默 (Dragging Suppression) 彻底消除鼠标移动窗口时的一切偶发卡顿
-    # -------------------------------------------------------------
-    def nativeEvent(self, event_type, message):
+    def closeEvent(self, event):
         try:
-            if event_type == b"windows_generic_MSG":
-                import ctypes
-                from ctypes import wintypes
-                msg = wintypes.MSG.from_address(int(message))
-                if msg.message == 0x0231: # WM_ENTERSIZEMOVE
-                    self.on_window_drag_started()
-                elif msg.message == 0x0232: # WM_EXITSIZEMOVE
-                    self.on_window_drag_ended()
+            if hasattr(self, "scan_worker") and self.scan_worker:
+                self.scan_worker.stop()
+            if hasattr(self, "notif_worker") and self.notif_worker:
+                self.notif_worker.stop()
+            if hasattr(self, "clip_worker") and self.clip_worker:
+                self.clip_worker.stop()
+            if hasattr(self, "app_loader_thread") and self.app_loader_thread:
+                self.app_loader_thread.stop()
+                self.app_loader_thread.quit()
+            if hasattr(self, "photo_indexer_thread") and self.photo_indexer_thread:
+                self.photo_indexer_thread.stop()
+                self.photo_indexer_thread.quit()
         except Exception:
             pass
-        return super().nativeEvent(event_type, message)
-
-    def on_window_drag_started(self):
-        if hasattr(self, "scan_worker"):
-            self.scan_worker.pause()
-        if hasattr(self, "notif_worker"):
-            self.notif_worker.pause()
-
-    def on_window_drag_ended(self):
-        if hasattr(self, "scan_worker"):
-            self.scan_worker.resume()
-        if hasattr(self, "notif_worker"):
-            self.notif_worker.resume()
+        super().closeEvent(event)
 
     def init_interfaces(self):
         # 1. Workspace
@@ -1092,6 +1164,7 @@ class FluentMainWindow(FluentWindow):
 
         if not devices:
             self.selected_device = None
+            self._loaded_device_id = None
             self.workspace_interface.update_device_info(None)
             self.file_transfer_interface.update_device("")
             self.clip_worker.update_device("")
@@ -1101,8 +1174,9 @@ class FluentMainWindow(FluentWindow):
         current_id = self.selected_device["id"] if self.selected_device else None
         target = next((d for d in devices if d["id"] == current_id), devices[0])
         
-        need_load = (self.selected_device is None or self.selected_device["id"] != target["id"])
+        need_load = (self._loaded_device_id is None or self._loaded_device_id != target["id"])
         self.selected_device = target
+        self.scan_worker.set_active_device(target["id"])
         self.clip_worker.update_device(target["id"])
         self.notif_worker.update_device(target["id"])
         self.file_transfer_interface.update_device(target["id"])
@@ -1110,6 +1184,7 @@ class FluentMainWindow(FluentWindow):
         self.workspace_interface.update_device_info(target)
 
         if need_load:
+            self._loaded_device_id = target["id"]
             self.load_installed_apps()
             self.load_all_photos()
 
@@ -1118,6 +1193,8 @@ class FluentMainWindow(FluentWindow):
             return
         target = self.devices[idx]
         self.selected_device = target
+        self._loaded_device_id = target["id"]
+        self.scan_worker.set_active_device(target["id"])
         self.clip_worker.update_device(target["id"])
         self.notif_worker.update_device(target["id"])
         self.file_transfer_interface.update_device(target["id"])
@@ -1229,11 +1306,21 @@ class FluentMainWindow(FluentWindow):
         InfoBar.info("旋转", "已向手机发送屏幕旋转指令", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=2000)
 
     # -------------------------------------------------------------
-    # Photo Gallery & Direct Preview with Infinite Scroll
+    # Photo Gallery & Direct Preview with Infinite Scroll (异步后台索引 0 阻塞)
     # -------------------------------------------------------------
     def load_all_photos(self):
         if not self.selected_device: return
-        photo_names = MediaHub.get_all_photo_names(self.selected_device["id"])
+        dev_id = self.selected_device["id"]
+
+        if self.photo_indexer_thread and self.photo_indexer_thread.isRunning():
+            return
+
+        self.photo_gallery_interface.lbl_status.setText("正在快速建立手机相册索引...")
+        self.photo_indexer_thread = PhotoIndexerThread(dev_id, None)
+        self.photo_indexer_thread.photos_indexed.connect(self.on_photos_indexed)
+        self.photo_indexer_thread.start()
+
+    def on_photos_indexed(self, photo_names: List[str]):
         self.photo_gallery_interface.reset_and_index(photo_names)
 
     def preview_photo(self, photo: Dict):
@@ -1249,12 +1336,23 @@ class FluentMainWindow(FluentWindow):
         dlg.exec()
 
     # -------------------------------------------------------------
-    # App Hub
+    # App Hub (异步后台加载与图标预热 0 阻塞)
     # -------------------------------------------------------------
     def load_installed_apps(self):
         if not self.selected_device: return
-        self.installed_apps = AdbEngine.get_installed_apps(self.selected_device["id"])
-        self.app_hub_interface.render_apps(self.installed_apps)
+        dev_id = self.selected_device["id"]
+
+        if self.app_loader_thread and self.app_loader_thread.isRunning():
+            return
+
+        self.app_hub_interface.show_loading()
+        self.app_loader_thread = AppLoaderThread(dev_id, None)
+        self.app_loader_thread.apps_loaded.connect(self.on_apps_loaded)
+        self.app_loader_thread.start()
+
+    def on_apps_loaded(self, apps: List[Dict]):
+        self.installed_apps = apps
+        self.app_hub_interface.render_apps(apps)
 
     # -------------------------------------------------------------
     # Launch Sessions

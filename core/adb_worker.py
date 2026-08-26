@@ -31,7 +31,7 @@ class AdbEngine:
     _static_prop_cache: Dict[str, Dict] = {}
 
     @classmethod
-    def get_devices(cls) -> List[Dict]:
+    def get_devices(cls, active_id: str = "") -> List[Dict]:
         res = cls.run_cmd(["devices", "-l"])
         if res.returncode != 0:
             return []
@@ -89,19 +89,28 @@ class AdbEngine:
                             "ip": ip
                         }
 
-                    # Get Battery & Measure dynamic roundtrip latency
-                    t_ping0 = time.time()
-                    b_res = cls.run_cmd(["-s", device_id, "shell", "dumpsys battery"], timeout=3)
-                    measured_lat = int((time.time() - t_ping0) * 1000)
-                    if measured_lat > 0:
-                        latency_ms = max(4, measured_lat)
+                    # 仅为当前活跃设备探测动态电池与实时延迟 避免多设备时子进程并发雪崩
+                    should_probe = (not active_id or device_id == active_id)
+                    if should_probe:
+                        t_ping0 = time.time()
+                        b_res = cls.run_cmd(["-s", device_id, "shell", "dumpsys battery"], timeout=3)
+                        measured_lat = int((time.time() - t_ping0) * 1000)
+                        if measured_lat > 0:
+                            latency_ms = max(4, measured_lat)
 
-                    if b_res.returncode == 0:
-                        l_m = re.search(r"level:\s*(\d+)", b_res.stdout, re.I)
-                        s_m = re.search(r"status:\s*(\d+)", b_res.stdout, re.I)
-                        level = int(l_m.group(1)) if l_m else 100
-                        is_charging = int(s_m.group(1)) in (2, 5) if s_m else False
-                        battery = {"level": level, "charging": is_charging}
+                        if b_res.returncode == 0:
+                            l_m = re.search(r"level:\s*(\d+)", b_res.stdout, re.I)
+                            s_m = re.search(r"status:\s*(\d+)", b_res.stdout, re.I)
+                            level = int(l_m.group(1)) if l_m else 100
+                            is_charging = int(s_m.group(1)) in (2, 5) if s_m else False
+                            battery = {"level": level, "charging": is_charging}
+                            cls._static_prop_cache[device_id]["battery"] = battery
+                            cls._static_prop_cache[device_id]["latency_ms"] = latency_ms
+                    else:
+                        cached_bat = cls._static_prop_cache.get(device_id, {})
+                        battery = cached_bat.get("battery", {"level": 100, "charging": False})
+                        latency_ms = cached_bat.get("latency_ms", 20)
+
 
 
                 devices.append({
@@ -397,34 +406,26 @@ class DeviceScanWorker(QThread):
     def __init__(self, parent=None):
         super().__init__(None)
         self.running = True
-        self.paused = False
+        self.active_id = ""
         self._loop_count = 0
 
-    def pause(self):
-        self.paused = True
-
-    def resume(self):
-        self.paused = False
+    def set_active_device(self, dev_id: str):
+        self.active_id = dev_id
 
     def run(self):
         while self.running:
-            if self.paused:
-                self.msleep(150)
-                continue
-
-            devices = AdbEngine.get_devices()
-            if not self.paused:
-                self.devices_updated.emit(devices)
+            devices = AdbEngine.get_devices(active_id=self.active_id)
+            self.devices_updated.emit(devices)
 
             self._loop_count += 1
-            if self._loop_count % 2 == 0 and not self.paused:
+            if self._loop_count % 3 == 0:
                 mdns_devs = AdbEngine.scan_mdns_devices()
-                if not self.paused:
-                    self.mdns_updated.emit(mdns_devs)
+                self.mdns_updated.emit(mdns_devs)
 
-            self.msleep(2500)
+            self.msleep(4000)
 
     def stop(self):
         self.running = False
         self.wait()
+
 
