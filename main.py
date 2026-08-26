@@ -16,12 +16,16 @@ def main():
     app.setApplicationName("AirLink Pro")
     app.setOrganizationName("AirLink")
 
-    # 单实例互斥守护 彻底防止后台重复启动多个僵尸进程与通知轰炸
+    # 单实例互斥与前台唤醒守护
     server_name = "AirLink_Pro_Single_Instance_Server_V2"
     socket = QLocalSocket()
     socket.connectToServer(server_name)
-    if socket.waitForConnected(400):
-        print("AirLink Pro 已在运行中，静默退出重复实例。")
+    if socket.waitForConnected(300):
+        # 向已有前台实例发送唤醒指令并退出当前重复进程
+        socket.write(b"ACTIVATE\n")
+        socket.flush()
+        socket.waitForBytesWritten(300)
+        socket.disconnectFromServer()
         sys.exit(0)
 
     server = QLocalServer()
@@ -33,6 +37,16 @@ def main():
 
     window = FluentMainWindow()
     window.show()
+
+    def on_new_connection():
+        conn = server.nextPendingConnection()
+        if conn:
+            window.showNormal()
+            window.raise_()
+            window.activateWindow()
+            conn.close()
+
+    server.newConnection.connect(on_new_connection)
 
     ret = app.exec()
     server.close()
