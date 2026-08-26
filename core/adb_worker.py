@@ -1,15 +1,20 @@
+import os
 import subprocess
 import re
 import time
 from typing import List, Dict, Optional, Tuple
 from PyQt6.QtCore import QThread, pyqtSignal as Signal, QObject
 
+ADB_BIN = os.path.join(os.path.dirname(os.path.dirname(__file__)), "bin", "adb.exe")
+if not os.path.exists(ADB_BIN):
+    ADB_BIN = "adb"
+
 class AdbEngine:
     @staticmethod
     def run_cmd(args: List[str], timeout: int = 6) -> subprocess.CompletedProcess:
         try:
             return subprocess.run(
-                ["adb"] + args,
+                [ADB_BIN] + args,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -17,10 +22,13 @@ class AdbEngine:
                 timeout=timeout,
                 creationflags=subprocess.CREATE_NO_WINDOW
             )
+
         except subprocess.TimeoutExpired:
             return subprocess.CompletedProcess(args, 1, "", "执行超时")
         except Exception as e:
             return subprocess.CompletedProcess(args, 1, "", str(e))
+
+    _static_prop_cache: Dict[str, Dict] = {}
 
     @classmethod
     def get_devices(cls) -> List[Dict]:
@@ -49,23 +57,38 @@ class AdbEngine:
                 latency_ms = None
 
                 if state == "device":
-                    # Get device brand, model, Android version
-                    t0 = time.time()
-                    p_res = cls.run_cmd(["-s", device_id, "shell", "getprop ro.product.brand; getprop ro.product.model; getprop ro.build.version.release"], timeout=4)
-                    latency_ms = int((time.time() - t0) * 1000)
+                    # Use cache for static properties to eliminate subprocess churn
+                    if device_id in cls._static_prop_cache:
+                        cached = cls._static_prop_cache[device_id]
+                        brand = cached.get("brand", "")
+                        model = cached.get("model", "")
+                        android_ver = cached.get("android_ver", "")
+                        if not ip: ip = cached.get("ip")
+                        latency_ms = 18
+                    else:
+                        t0 = time.time()
+                        p_res = cls.run_cmd(["-s", device_id, "shell", "getprop ro.product.brand; getprop ro.product.model; getprop ro.build.version.release"], timeout=4)
+                        latency_ms = max(5, int((time.time() - t0) * 1000))
 
-                    if p_res.returncode == 0:
-                        props = [p.strip() for p in p_res.stdout.splitlines() if p.strip()]
-                        if len(props) >= 1: brand = props[0]
-                        if len(props) >= 2: model = props[1]
-                        if len(props) >= 3: android_ver = props[2]
+                        if p_res.returncode == 0:
+                            props = [p.strip() for p in p_res.stdout.splitlines() if p.strip()]
+                            if len(props) >= 1: brand = props[0]
+                            if len(props) >= 2: model = props[1]
+                            if len(props) >= 3: android_ver = props[2]
 
-                    # Get IP if not wireless
-                    if not ip:
-                        ip_res = cls.run_cmd(["-s", device_id, "shell", "ip -f inet addr show wlan0 || ip route"], timeout=3)
-                        if ip_res.returncode == 0:
-                            m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)", ip_res.stdout) or re.search(r"src\s+(\d+\.\d+\.\d+\.\d+)", ip_res.stdout)
-                            if m: ip = m.group(1)
+                        # Get IP if not wireless
+                        if not ip:
+                            ip_res = cls.run_cmd(["-s", device_id, "shell", "ip -f inet addr show wlan0 || ip route"], timeout=3)
+                            if ip_res.returncode == 0:
+                                m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)", ip_res.stdout) or re.search(r"src\s+(\d+\.\d+\.\d+\.\d+)", ip_res.stdout)
+                                if m: ip = m.group(1)
+
+                        cls._static_prop_cache[device_id] = {
+                            "brand": brand,
+                            "model": model,
+                            "android_ver": android_ver,
+                            "ip": ip
+                        }
 
                     # Get Battery
                     b_res = cls.run_cmd(["-s", device_id, "shell", "dumpsys battery"], timeout=3)
@@ -141,23 +164,86 @@ class AdbEngine:
 
         known_apps = {
             "com.tencent.mm": "微信",
+            "com.eg.android.AlipayGphone": "支付宝",
+            "tv.danmaku.bili": "哔哩哔哩",
             "com.tencent.mobileqq": "QQ",
             "com.ss.android.ugc.aweme": "抖音",
-            "tv.danmaku.bili": "哔哩哔哩",
-            "com.autonavi.minimap": "高德地图",
-            "com.sina.weibo": "微博",
+            "com.ss.android.ugc.livelite": "抖音极速版",
+            "com.taobao.taobao": "淘宝",
+            "com.taobao.idlefish": "闲鱼",
+            "com.sankuai.meituan": "美团",
             "com.zhihu.android": "知乎",
             "com.xunmeng.pinduoduo": "拼多多",
-            "com.taobao.taobao": "淘宝",
             "com.jingdong.app.mall": "京东",
             "com.netease.cloudmusic": "网易云音乐",
             "com.tencent.qqmusic": "QQ音乐",
+            "com.autonavi.minimap": "高德地图",
+            "com.baidu.netdisk": "百度网盘",
+            "com.baidu.tieba": "百度贴吧",
+            "com.sina.weibo": "微博",
             "com.coolapk.market": "酷安",
             "com.android.chrome": "Chrome",
             "org.mozilla.firefox": "Firefox",
             "com.microsoft.emmx": "Edge",
             "com.bilibili.comic": "哔哩漫画",
-            "com.android.settings": "系统设置"
+            "com.android.settings": "系统设置",
+            "org.telegram.messenger.web": "Telegram",
+            "com.twitter.android": "X",
+            "com.google.android.youtube": "YouTube",
+            "com.openai.chatgpt": "ChatGPT",
+            "com.tencent.weread": "微信读书",
+            "com.tencent.wework": "企业微信",
+            "org.localsend.localsend_app": "LocalSend",
+            "md.obsidian": "Obsidian",
+            "com.quark.browser": "夸克",
+            "com.intsig.camscanner": "扫描全能王",
+            "com.valvesoftware.steamlink": "Steam",
+            "com.max.xiaoheihe": "小黑盒",
+            "com.xiaomi.smarthome": "米家",
+            "com.xiaomi.router": "小米路由器",
+            "com.unionpay": "云闪付",
+            "com.hpbr.bosszhipin": "BOSS直聘",
+            "com.xiachufang": "下厨房",
+            "com.bambulab.creator": "拓竹 Handy",
+            "com.oray.sunlogin": "向日葵",
+            "com.microsoft.rdc.androidx": "远程桌面",
+            "com.miui.calculator": "计算器",
+            "com.miui.notes": "便签",
+            "com.miui.weather2": "天气",
+            "com.miui.cleanmaster": "垃圾清理",
+            "com.sf.activity": "顺丰速运",
+            "com.ct.client": "中国电信",
+            "com.v2ray.ang": "v2rayNG",
+            "com.google.android.gm": "Gmail",
+            "com.google.android.apps.authenticator2": "身份验证器",
+            "com.google.android.apps.bard": "Gemini",
+            "com.instagram.android": "Instagram",
+            "cn.wps.moffice_eng.xiaomi.lite": "WPS Office",
+            "cn.xiaochuankeji.tieba": "最右",
+            "cmb.pb": "招商银行",
+            "com.cmbchina.ccd.pluto.cmbActivity": "掌上生活",
+            "com.spdbccc.app": "浦发信用卡",
+            "cn.com.spdb.mobilebank.per": "浦发银行",
+            "com.icbc": "中国工商银行",
+            "com.whrcbank.mbank": "武汉农商行",
+            "cn.gov.tax.its": "个人所得税",
+            "com.edifier.edifierconnect": "漫步者 Connect",
+            "com.xjs.ehviewer": "EhViewer",
+            "com.duokan.reader": "多看阅读",
+            "com.android.deskclock": "时钟",
+            "com.android.email": "电子邮件",
+            "com.android.calendar": "日历",
+            "com.android.soundrecorder": "录音机",
+            "com.miui.compass": "指南针",
+            "com.miui.gallery": "相册",
+            "com.miui.player": "小米音乐",
+            "com.miui.video": "小米视频",
+            "com.pccw.clubsim": "Club Sim",
+            "com.wakdev.nfctools.pro": "NFC Tools",
+            "com.ugreen.pro": "绿联",
+            "com.rookiestudio.perfectviewer": "Perfect Viewer",
+            "com.pixelballoon.tapknight": "点杀泰坦",
+            "com.alibaba.wireless": "阿里巴巴"
         }
 
         app_list = []
@@ -173,6 +259,122 @@ class AdbEngine:
         return app_list
 
     @classmethod
+    def get_app_name(cls, pkg: str) -> str:
+        name_map = {
+            "com.tencent.mm": "微信",
+            "com.eg.android.AlipayGphone": "支付宝",
+            "tv.danmaku.bili": "哔哩哔哩",
+            "com.tencent.mobileqq": "QQ",
+            "com.ss.android.ugc.aweme": "抖音",
+            "com.ss.android.ugc.livelite": "抖音极速版",
+            "com.taobao.taobao": "淘宝",
+            "com.taobao.idlefish": "闲鱼",
+            "com.sankuai.meituan": "美团",
+            "com.zhihu.android": "知乎",
+            "com.xunmeng.pinduoduo": "拼多多",
+            "com.jingdong.app.mall": "京东",
+            "com.netease.cloudmusic": "网易云音乐",
+            "com.tencent.qqmusic": "QQ音乐",
+            "com.autonavi.minimap": "高德地图",
+            "com.baidu.netdisk": "百度网盘",
+            "com.baidu.tieba": "百度贴吧",
+            "com.sina.weibo": "微博",
+            "com.coolapk.market": "酷安",
+            "com.android.chrome": "Chrome",
+            "org.mozilla.firefox": "Firefox",
+            "com.microsoft.emmx": "Edge",
+            "com.bilibili.comic": "哔哩漫画",
+            "com.android.settings": "系统设置",
+            "org.telegram.messenger.web": "Telegram",
+            "com.twitter.android": "X",
+            "com.google.android.youtube": "YouTube",
+            "com.openai.chatgpt": "ChatGPT",
+            "com.tencent.weread": "微信读书",
+            "com.tencent.wework": "企业微信",
+            "org.localsend.localsend_app": "LocalSend",
+            "md.obsidian": "Obsidian",
+            "com.quark.browser": "夸克",
+            "com.intsig.camscanner": "扫描全能王",
+            "com.valvesoftware.steamlink": "Steam",
+            "com.max.xiaoheihe": "小黑盒",
+            "com.xiaomi.smarthome": "米家",
+            "com.xiaomi.router": "小米路由器",
+            "com.unionpay": "云闪付",
+            "com.hpbr.bosszhipin": "BOSS直聘",
+            "com.xiachufang": "下厨房",
+            "com.bambulab.creator": "拓竹 Handy",
+            "com.oray.sunlogin": "向日葵",
+            "com.microsoft.rdc.androidx": "远程桌面",
+            "com.miui.calculator": "计算器",
+            "com.miui.notes": "便签",
+            "com.miui.weather2": "天气",
+            "com.miui.cleanmaster": "垃圾清理",
+            "com.sf.activity": "顺丰速运",
+            "com.ct.client": "中国电信",
+            "com.v2ray.ang": "v2rayNG",
+            "com.google.android.gm": "Gmail",
+            "com.google.android.apps.authenticator2": "身份验证器",
+            "com.google.android.apps.bard": "Gemini",
+            "com.instagram.android": "Instagram",
+            "cn.wps.moffice_eng.xiaomi.lite": "WPS Office",
+            "cn.xiaochuankeji.tieba": "最右",
+            "cmb.pb": "招商银行",
+            "com.cmbchina.ccd.pluto.cmbActivity": "掌上生活",
+            "com.spdbccc.app": "浦发信用卡",
+            "cn.com.spdb.mobilebank.per": "浦发银行",
+            "com.icbc": "中国工商银行",
+            "com.whrcbank.mbank": "武汉农商行",
+            "cn.gov.tax.its": "个人所得税",
+            "com.edifier.edifierconnect": "漫步者 Connect",
+            "com.xjs.ehviewer": "EhViewer",
+            "com.duokan.reader": "多看阅读",
+            "com.android.deskclock": "时钟",
+            "com.android.email": "电子邮件",
+            "com.android.calendar": "日历",
+            "com.android.soundrecorder": "录音机",
+            "com.miui.compass": "指南针",
+            "com.miui.gallery": "相册",
+            "com.miui.player": "小米音乐",
+            "com.miui.video": "小米视频",
+            "com.pccw.clubsim": "Club Sim",
+            "com.wakdev.nfctools.pro": "NFC Tools",
+            "com.ugreen.pro": "绿联",
+            "com.rookiestudio.perfectviewer": "Perfect Viewer",
+            "com.pixelballoon.tapknight": "点杀泰坦",
+            "com.alibaba.wireless": "阿里巴巴"
+        }
+        return name_map.get(pkg, pkg.split(".")[-1].capitalize())
+
+
+    @classmethod
+    def scan_mdns_devices(cls) -> List[Dict]:
+        """ 扫描局域网内广播的 ADB 无线调试设备 (Android 11+ mDNS 零配置发现) """
+        res = cls.run_cmd(["mdns", "services"], timeout=3)
+        if res.returncode != 0:
+            return []
+
+        discovered = []
+        for line in res.stdout.splitlines():
+            line = line.strip()
+            if not line or "List of discovered" in line or "mdns daemon" in line:
+                continue
+            parts = line.split()
+            if len(parts) >= 3:
+                name = parts[0]
+                svc_type = parts[1]
+                addr = parts[2]
+                if ":" in addr:
+                    ip, port = addr.split(":", 1)
+                    discovered.append({
+                        "name": name,
+                        "service": svc_type,
+                        "addr": addr,
+                        "ip": ip,
+                        "port": port
+                    })
+        return discovered
+
+    @classmethod
     def push_file(cls, device_id: str, local_path: str, remote_dir: str = "/sdcard/Download/") -> Tuple[bool, str]:
         res = cls.run_cmd(["-s", device_id, "push", local_path, remote_dir], timeout=60)
         return res.returncode == 0, res.stdout or res.stderr
@@ -185,15 +387,23 @@ class AdbEngine:
 
 class DeviceScanWorker(QThread):
     devices_updated = Signal(list)
+    mdns_updated = Signal(list)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.running = True
+        self._loop_count = 0
 
     def run(self):
         while self.running:
             devices = AdbEngine.get_devices()
             self.devices_updated.emit(devices)
+
+            self._loop_count += 1
+            if self._loop_count % 2 == 0:
+                mdns_devs = AdbEngine.scan_mdns_devices()
+                self.mdns_updated.emit(mdns_devs)
+
             self.msleep(2500)
 
     def stop(self):

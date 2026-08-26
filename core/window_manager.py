@@ -57,8 +57,17 @@ class SessionManager(QObject):
         if fullscreen:
             args.append("--fullscreen")
 
-        # Titles without emoji
-        if mode == "virtual_display":
+        # Direct3D 11 GPU hardware rendering for ultra-low latency & zero lag
+        args.append("--render-driver=direct3d11")
+
+        # Titles and Display modes
+        if mode == "desktop":
+            desktop_res = new_display if ("x" in new_display and "/" in new_display) else "1920x1080/240"
+            args.append(f"--new-display={desktop_res}")
+            if target_app:
+                args.append(f"--start-app=+{target_app}")
+            title = f"AirLink 电脑桌面/平板协同 [{device_id}]"
+        elif mode == "virtual_display":
             args.append(f"--new-display={new_display}")
             if target_app:
                 args.append(f"--start-app=+{target_app}")
@@ -74,13 +83,11 @@ class SessionManager(QObject):
 
         try:
             self.log_message.emit(f"[启动] 执行指令: {' '.join(args)}")
+            # Use DEVNULL to prevent OS pipe buffer deadlock from unread Scrcpy logs
             proc = subprocess.Popen(
                 args,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 creationflags=subprocess.CREATE_NO_WINDOW
             )
 

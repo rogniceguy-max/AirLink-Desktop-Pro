@@ -18,6 +18,7 @@ ENV/
 
 # Temporary caches & icons
 cache/thumbnails/
+cache/preview/
 cache/icons/temp_*.apk
 
 # IDE & Editor files

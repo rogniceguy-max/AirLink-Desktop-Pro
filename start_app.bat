@@ -6,4 +6,8 @@ echo =======================================================
 echo   🚀 正在启动 AirLink Desktop Pro (原生多窗口协同客户端)
 echo =======================================================
 
-"C:\Users\czy19\AppData\Local\Programs\Python\Python314\python.exe" main.py
+python main.py
+if %errorlevel% neq 0 (
+    echo [AirLink] 运行出错或已退出，按任意键关闭窗口...
+    pause > nul
+)

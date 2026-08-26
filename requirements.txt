@@ -5,3 +5,4 @@ darkdetect>=0.8.0
 pyperclip>=1.8.2
 Pillow>=10.0.0
 pywin32>=306
+win11toast>=0.36.0
