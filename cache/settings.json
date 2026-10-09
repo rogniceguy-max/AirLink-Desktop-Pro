@@ -2,6 +2,7 @@
   "new_display": "720x1600",
   "max_fps": 60,
   "bitrate": "8M",
+  "keyboard_mode": "uhid",
   "stay_awake": true,
   "audio": true,
   "always_on_top": true,

@@ -12,7 +12,7 @@ from PyQt6.QtGui import QDragEnterEvent, QDropEvent, QIcon, QPixmap, QCursor, QD
 from qfluentwidgets import (
     FluentWindow, NavigationItemPosition, ScrollArea,
     CardWidget, ElevatedCardWidget, SimpleCardWidget,
-    PrimaryPushButton, PushButton, SwitchButton, SearchLineEdit, ComboBox,
+    PrimaryPushButton, PushButton, SwitchButton, SearchLineEdit, LineEdit, ComboBox,
     TitleLabel, SubtitleLabel, BodyLabel, CaptionLabel,
     InfoBar, InfoBarPosition, FluentIcon as FIF, setTheme, Theme
 )
@@ -24,6 +24,7 @@ from core.media_hub import MediaHub
 from core.clipboard_sync import ClipboardSyncWorker
 from core.notification_worker import NotificationWorker
 from core.file_manager import FileManager
+from core.ime_injector import ImeInjector
 from ui.fluent_pair_dialog import FluentPairDialog
 from ui.fluent_photo_preview import PhotoPreviewDialog
 from ui.fluent_file_explorer import FileExplorerWidget
@@ -387,6 +388,33 @@ class WorkspaceInterface(ScrollArea):
         tools_layout.addLayout(tools_row)
         self.layout.addWidget(self.tools_card)
 
+        # Quick Text Injection Card (快捷文本直投)
+        self.text_inject_card = CardWidget(self.view)
+        ti_layout = QVBoxLayout(self.text_inject_card)
+        ti_layout.setContentsMargins(18, 16, 18, 16)
+        ti_layout.setSpacing(10)
+
+        ti_title = SubtitleLabel("快捷文本直投", self.text_inject_card)
+        ti_desc = CaptionLabel("使用电脑微软拼音或搜狗输入法打字 按回车键直接毫秒级投递至手机当前输入框", self.text_inject_card)
+        ti_desc.setStyleSheet(f"font-size: 12px; color: {SUBTITLE_COLOR};")
+        ti_layout.addWidget(ti_title)
+        ti_layout.addWidget(ti_desc)
+
+        ti_row = QHBoxLayout()
+        ti_row.setSpacing(10)
+        self.input_text = LineEdit(self.text_inject_card)
+        self.input_text.setPlaceholderText("在此输入中文文本或长网址 按回车立即直投手机...")
+        self.input_text.returnPressed.connect(self.main_win.send_quick_text)
+        ti_row.addWidget(self.input_text)
+
+        self.btn_send_text = PrimaryPushButton("发送到手机", self.text_inject_card, FIF.SEND)
+        self.btn_send_text.setFixedHeight(34)
+        self.btn_send_text.clicked.connect(self.main_win.send_quick_text)
+        ti_row.addWidget(self.btn_send_text)
+
+        ti_layout.addLayout(ti_row)
+        self.layout.addWidget(self.text_inject_card)
+
         self.layout.addStretch()
 
     def update_device_info(self, target: Optional[Dict]):
@@ -400,6 +428,8 @@ class WorkspaceInterface(ScrollArea):
             self.btn_rotate.setEnabled(False)
             self.btn_switch_wireless.setEnabled(False)
             self.btn_disconnect.setEnabled(False)
+            self.input_text.setEnabled(False)
+            self.btn_send_text.setEnabled(False)
         else:
             self.status_capsule.set_online()
             conn_str = f"5GHz Wi-Fi {target['ip']}" if target["is_wireless"] else "USB 高速直连"
@@ -415,6 +445,8 @@ class WorkspaceInterface(ScrollArea):
             self.btn_rotate.setEnabled(True)
             self.btn_switch_wireless.setEnabled(not target["is_wireless"])
             self.btn_disconnect.setEnabled(True)
+            self.input_text.setEnabled(True)
+            self.btn_send_text.setEnabled(True)
 
 
 # -------------------------------------------------------------------------
@@ -950,6 +982,20 @@ class SettingsInterface(ScrollArea):
         b_row.addWidget(self.combo_bitrate)
         ql.addLayout(b_row)
 
+        # Keyboard Mode Row (键盘输入模式)
+        k_row = QHBoxLayout()
+        k_row.addWidget(BodyLabel("键盘输入模式:", q_card))
+        k_row.addStretch()
+        self.combo_kbd = ComboBox(q_card)
+        self.combo_kbd.addItems([
+            "UHID 物理内核键盘 推荐 配合手机输入法",
+            "SDK 软件注入模式 兼容模式"
+        ])
+        self.combo_kbd.setFixedWidth(240)
+        self.combo_kbd.currentIndexChanged.connect(self.save_config)
+        k_row.addWidget(self.combo_kbd)
+        ql.addLayout(k_row)
+
         self.layout.addWidget(q_card)
 
         # Features Card
@@ -1017,6 +1063,7 @@ class SettingsInterface(ScrollArea):
             "new_display": self.combo_res.currentText().split(" ")[0],
             "max_fps": int(self.combo_fps.currentText().split(" ")[0]),
             "bitrate": self.combo_bitrate.currentText().split(" ")[0],
+            "keyboard_mode": "uhid" if "UHID" in self.combo_kbd.currentText() else "sdk",
             "stay_awake": self.sw_stay_awake.isChecked(),
             "audio": self.sw_audio.isChecked(),
             "always_on_top": self.sw_top.isChecked(),
@@ -1056,6 +1103,12 @@ class SettingsInterface(ScrollArea):
             for i in range(self.combo_bitrate.count()):
                 if bit_val in self.combo_bitrate.itemText(i):
                     self.combo_bitrate.setCurrentIndex(i)
+                    break
+
+            kbd_val = cfg.get("keyboard_mode", "uhid")
+            for i in range(self.combo_kbd.count()):
+                if ("UHID" in self.combo_kbd.itemText(i) and kbd_val == "uhid") or ("SDK" in self.combo_kbd.itemText(i) and kbd_val == "sdk"):
+                    self.combo_kbd.setCurrentIndex(i)
                     break
 
             self.sw_stay_awake.setChecked(cfg.get("stay_awake", True))
@@ -1372,7 +1425,8 @@ class FluentMainWindow(FluentWindow):
             audio=cfg["audio"],
             bitrate=cfg["bitrate"],
             max_fps=cfg["max_fps"],
-            always_on_top=cfg["always_on_top"]
+            always_on_top=cfg["always_on_top"],
+            keyboard_mode=cfg.get("keyboard_mode", "uhid")
         )
         InfoBar.success("已启动", "主屏物理息屏协同已呈现 窗口内直接打字", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3500)
 
@@ -1398,7 +1452,8 @@ class FluentMainWindow(FluentWindow):
                     audio=cfg["audio"],
                     bitrate=cfg["bitrate"],
                     max_fps=cfg["max_fps"],
-                    always_on_top=cfg["always_on_top"]
+                    always_on_top=cfg["always_on_top"],
+                    keyboard_mode=cfg.get("keyboard_mode", "uhid")
                 )
                 InfoBar.success("已启动", "主屏横屏协同已开启", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3500)
             elif dlg.selected_pkg:
@@ -1415,7 +1470,8 @@ class FluentMainWindow(FluentWindow):
                     new_display=desktop_res,
                     target_app=dlg.selected_pkg,
                     app_name=dlg.selected_name,
-                    always_on_top=cfg["always_on_top"]
+                    always_on_top=cfg["always_on_top"],
+                    keyboard_mode=cfg.get("keyboard_mode", "uhid")
                 )
                 InfoBar.success("已启动", f"{dlg.selected_name} 平板大屏模式协同已开启", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3500)
 
@@ -1436,9 +1492,27 @@ class FluentMainWindow(FluentWindow):
             new_display=cfg["new_display"],
             target_app=app["pkg"],
             app_name=app["name"],
-            always_on_top=cfg["always_on_top"]
+            always_on_top=cfg["always_on_top"],
+            keyboard_mode=cfg.get("keyboard_mode", "uhid")
         )
         InfoBar.success("已开窗", f"应用 {app['name']} 独立窗口已启动", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3000)
+
+    def send_quick_text(self):
+        if not self.selected_device:
+            InfoBar.warning("提示", "请先连接一台设备", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=2500)
+            return
+
+        text = self.workspace_interface.input_text.text().strip()
+        if not text:
+            return
+
+        ok, msg = ImeInjector.send_text_to_device(self.selected_device["id"], text)
+        if ok:
+            self.workspace_interface.input_text.clear()
+            preview = text if len(text) <= 15 else text[:15] + "..."
+            InfoBar.success("直投成功", f"文本已发送至手机光标位置: {preview}", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=2500)
+        else:
+            InfoBar.error("直投失败", msg, parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3500)
 
     # -------------------------------------------------------------
     # Global Drag & Drop Everywhere on Window

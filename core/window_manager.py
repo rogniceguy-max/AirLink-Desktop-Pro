@@ -25,15 +25,19 @@ class SessionManager(QObject):
         target_app: str = "",
         app_name: str = "",
         always_on_top: bool = True,
-        fullscreen: bool = False
+        fullscreen: bool = False,
+        keyboard_mode: str = "uhid"
     ) -> Optional[str]:
         args = ["scrcpy"]
 
         if device_id:
             args.extend(["-s", device_id])
 
-        # Enable Windows IME Chinese text input & keyboard forwarding
-        args.extend(["--keyboard=sdk", "--prefer-text"])
+        # 键盘输入模式：UHID 内核物理硬件模式 (推荐) vs SDK 注入兼容模式
+        if keyboard_mode == "uhid":
+            args.append("--keyboard=uhid")
+        else:
+            args.extend(["--keyboard=sdk", "--prefer-text"])
 
         # Physical Screen Off & Stay Awake
         if turn_screen_off and mode == "mirror":

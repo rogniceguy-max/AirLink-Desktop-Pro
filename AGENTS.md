@@ -15,9 +15,9 @@
    - 所有卡片统一使用 `CardWidget`，严禁在主界面手写赛博朋克渐变、亮紫色或高光阴影。
    - 标题层级统一：主标题 `TitleLabel (22px)`，卡片标题 `SubtitleLabel (15px)`，全局副标题 `CaptionLabel (12px, rgba(255,255,255,0.6))`。
    - Switch 开关必须调用 `.setOnText("")` 和 `.setOffText("")`，保持纯粹胶囊样式。
-3. **输入法直通支持 (Windows IME Direct Typing)**：
-   - Scrcpy 窗口启动参数必须包含 `--keyboard=sdk` 与 `--prefer-text`。
-   - 确保用户在电脑弹出的任何应用窗口中，直接使用 Windows 微软拼音/搜狗输入法打字，汉字直接流畅上屏。
+3. **键盘输入与文本直投双模架构 (UHID Kernel Keyboard + Text Injection)**：
+   - 默认采用 Scrcpy 官方首推的 `--keyboard=uhid` 物理内核键盘模拟模式，提供零延迟硬件级输入，配合手机端输入法（微信输入法、搜狗、Gboard 等）获得最稳定打字体验；偏好设置中保留 SDK 兼容模式可选。
+   - 协同主页内置【快捷文本直投】卡片，使用电脑微软拼音/搜狗输入法打字，按回车直接通过 `ImeInjector` 毫秒级灌入手机当前聚焦的应用输入框。
 
 ---
 
