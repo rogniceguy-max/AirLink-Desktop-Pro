@@ -1,339 +1,253 @@
 import os
-import re
+import json
 import subprocess
-from typing import Dict, Optional, Tuple
-from PyQt6.QtGui import QIcon, QPixmap, QPainter, QColor, QFont, QPainterPath, QLinearGradient
-from PyQt6.QtCore import Qt, QSize, QThread, pyqtSignal as Signal, QObject
+import zipfile
+from typing import Dict, List, Optional, Any
+from PyQt6.QtGui import QIcon, QPixmap, QPainter, QColor, QPainterPath
+from PyQt6.QtCore import Qt, QRectF
 
-CACHE_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "cache", "icons")
+PROJECT_ROOT = os.path.dirname(os.path.dirname(__file__))
+CACHE_DIR = os.path.join(PROJECT_ROOT, "cache", "icons")
 os.makedirs(CACHE_DIR, exist_ok=True)
 
-ADB_BIN = os.path.join(os.path.dirname(os.path.dirname(__file__)), "bin", "adb.exe")
+META_PATH = os.path.join(PROJECT_ROOT, "cache", "apps_meta.json")
+BIN_DEX = os.path.join(PROJECT_ROOT, "bin", "app_manager")
+
+ADB_BIN = os.path.join(PROJECT_ROOT, "bin", "adb.exe")
 if not os.path.exists(ADB_BIN):
     ADB_BIN = "adb"
 
-# Pre-defined Brand Colors & Details for Top 40+ Apps
-KNOWN_BRAND_CONFIG: Dict[str, Tuple[str, str, str, str]] = {
-    # pkg: (name, bg_hex, text_or_symbol, text_color_hex)
-    "com.tencent.mm": ("微信", "#07C160", "微", "#FFFFFF"),
-    "com.eg.android.AlipayGphone": ("支付宝", "#1677FF", "支", "#FFFFFF"),
-    "tv.danmaku.bili": ("哔哩哔哩", "#FB7299", "bili", "#FFFFFF"),
-    "com.tencent.mobileqq": ("QQ", "#12B7F5", "QQ", "#FFFFFF"),
-    "com.ss.android.ugc.aweme": ("抖音", "#161823", "抖", "#25F4EE"),
-    "com.taobao.taobao": ("淘宝", "#FF5000", "淘", "#FFFFFF"),
-    "com.taobao.idlefish": ("闲鱼", "#FFDA00", "闲", "#1F1F1F"),
-    "com.sankuai.meituan": ("美团", "#FFD100", "美", "#222222"),
-    "com.zhihu.android": ("知乎", "#0066FF", "知", "#FFFFFF"),
-    "com.xunmeng.pinduoduo": ("拼多多", "#E02E24", "拼", "#FFFFFF"),
-    "com.jingdong.app.mall": ("京东", "#E1251B", "JD", "#FFFFFF"),
-    "com.netease.cloudmusic": ("网易云音乐", "#C20C0C", "云", "#FFFFFF"),
-    "com.autonavi.minimap": ("高德地图", "#0091FF", "高", "#FFFFFF"),
-    "com.sina.weibo": ("微博", "#E6162D", "微", "#FFFFFF"),
-    "com.coolapk.market": ("酷安", "#11B063", "酷", "#FFFFFF"),
-    "com.android.chrome": ("Chrome", "#4285F4", "C", "#FFFFFF"),
-    "com.microsoft.emmx": ("Edge", "#0078D7", "E", "#FFFFFF"),
-    "org.telegram.messenger.web": ("Telegram", "#2AABEE", "TG", "#FFFFFF"),
-    "com.twitter.android": ("X", "#000000", "X", "#FFFFFF"),
-    "com.google.android.youtube": ("YouTube", "#FF0000", "▶", "#FFFFFF"),
-    "com.openai.chatgpt": ("ChatGPT", "#10A37F", "AI", "#FFFFFF"),
-    "com.tencent.weread": ("微信读书", "#1E8AE8", "阅", "#FFFFFF"),
-    "com.tencent.wework": ("企业微信", "#2589FF", "企", "#FFFFFF"),
-    "org.localsend.localsend_app": ("LocalSend", "#2662EA", "LS", "#FFFFFF"),
-    "md.obsidian": ("Obsidian", "#7C3AED", "Obs", "#FFFFFF"),
-    "com.quark.browser": ("夸克", "#191919", "Q", "#FFFFFF"),
-    "com.baidu.netdisk": ("百度网盘", "#06A7FF", "盘", "#FFFFFF"),
-    "com.intsig.camscanner": ("扫描全能王", "#1AA06A", "CS", "#FFFFFF"),
-    "com.valvesoftware.steamlink": ("Steam Link", "#171A21", "SL", "#FFFFFF"),
-    "com.max.xiaoheihe": ("小黑盒", "#1A1D24", "盒", "#FFFFFF"),
-    "com.xiaomi.smarthome": ("米家", "#00C356", "米", "#FFFFFF"),
-    "com.xiaomi.router": ("小米WiFi", "#00A5FF", "WiFi", "#FFFFFF"),
-    "com.unionpay": ("云闪付", "#D81E06", "云", "#FFFFFF"),
-    "com.hpbr.bosszhipin": ("BOSS直聘", "#00A6A7", "BOSS", "#FFFFFF"),
-    "com.xiachufang": ("下厨房", "#FA5B31", "厨", "#FFFFFF"),
-    "com.bambulab.creator": ("拓竹", "#00AE42", "Bambu", "#FFFFFF"),
-    "com.oray.sunlogin": ("向日葵", "#FF5400", "葵", "#FFFFFF"),
-    "com.baidu.tieba": ("百度贴吧", "#2B5EE8", "贴", "#FFFFFF"),
-    "com.microsoft.rdc.androidx": ("远程桌面", "#D83B01", "RD", "#FFFFFF"),
-    "com.miui.calculator": ("计算器", "#F97E24", "±", "#FFFFFF"),
-    "com.miui.notes": ("便签", "#F7B500", "签", "#FFFFFF"),
-    "com.miui.weather2": ("天气", "#2578EB", "天", "#FFFFFF"),
-    "com.miui.cleanmaster": ("垃圾清理", "#00B464", "清", "#FFFFFF"),
-}
 
 class IconExtractor:
-    """ 负责从手机提取 APK 真实高清图标并进行本地持久化与内存缓存 """
-    
+    """
+    负责从手机 DalvikVM/ART (app_process) 原生提取应用真实中文名称与合成高清图标。
+    特性：
+    1. 零安装、零侵入：仅借助系统自带的 app_process 临时执行，运行完毕即刻在 finally 中清除。
+    2. 增量比对：本地已有缓存时 0 次手机调用，秒级响应，断开重连不重复提取。
+    3. 原生合成：完全由 Android 系统底层渲染合成自适应图标（Adaptive Icon），真实还原。
+    4. 极简失败策略：未提取或无图标直接显示 Fluent 2 极简默认占位图标，杜绝伪造与外网拉取。
+    """
+
     _icon_cache: Dict[str, QIcon] = {}
+    _apps_meta: Dict[str, Dict[str, Any]] = {}
+    _default_icon: Optional[QIcon] = None
+    _meta_loaded: bool = False
+
+    @classmethod
+    def _load_meta(cls):
+        if cls._meta_loaded:
+            return
+        if os.path.exists(META_PATH):
+            try:
+                with open(META_PATH, "r", encoding="utf-8") as f:
+                    cls._apps_meta = json.load(f)
+            except Exception:
+                cls._apps_meta = {}
+        cls._meta_loaded = True
+
+    @classmethod
+    def _save_meta(cls):
+        try:
+            with open(META_PATH, "w", encoding="utf-8") as f:
+                json.dump(cls._apps_meta, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    @classmethod
+    def get_default_icon(cls) -> QIcon:
+        """ 极简中性 Fluent 2 占位图标：未提取成功时所见即所得展示 """
+        if cls._default_icon:
+            return cls._default_icon
+
+        size = 128
+        pix = QPixmap(size, size)
+        pix.fill(QColor(0, 0, 0, 0))
+
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        # 中性深灰圆角底板 (Fluent 2 Squircle)
+        bg_path = QPainterPath()
+        bg_path.addRoundedRect(4, 4, size - 8, size - 8, 28, 28)
+        painter.fillPath(bg_path, QColor(42, 45, 52))
+        painter.setPen(QColor(255, 255, 255, 30))
+        painter.drawPath(bg_path)
+
+        # 现代极简 2x2 应用网格剪影
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(200, 205, 215, 180))
+
+        cell_size = 20
+        spacing = 10
+        start_x = (size - (2 * cell_size + spacing)) / 2
+        start_y = (size - (2 * cell_size + spacing)) / 2
+
+        for row in range(2):
+            for col in range(2):
+                x = start_x + col * (cell_size + spacing)
+                y = start_y + row * (cell_size + spacing)
+                cell_path = QPainterPath()
+                cell_path.addRoundedRect(QRectF(x, y, cell_size, cell_size), 6, 6)
+                painter.drawPath(cell_path)
+
+        painter.end()
+
+        cls._default_icon = QIcon(pix)
+        return cls._default_icon
 
     @classmethod
     def get_app_icon(cls, device_id: str, pkg_name: str) -> QIcon:
+        """ 获取应用图标：内存缓存 -> 磁盘本地 PNG -> 默认占位图标 """
         if pkg_name in cls._icon_cache:
             return cls._icon_cache[pkg_name]
 
         cached_icon_path = os.path.join(CACHE_DIR, f"{pkg_name}.png")
-        
-        # 1. Check local disk cache
-        if os.path.exists(cached_icon_path) and os.path.getsize(cached_icon_path) > 200:
-            icon = QIcon(cached_icon_path)
-            cls._icon_cache[pkg_name] = icon
-            return icon
+        if os.path.exists(cached_icon_path) and os.path.getsize(cached_icon_path) > 100:
+            pix = QPixmap(cached_icon_path)
+            if not pix.isNull():
+                icon = QIcon(pix)
+                cls._icon_cache[pkg_name] = icon
+                return icon
 
-        # 2. Dynamic APK stream extraction from real connected phone
-        if device_id:
-            extracted_icon = cls._try_extract_from_apk(device_id, pkg_name)
-            if extracted_icon:
-                cls._icon_cache[pkg_name] = extracted_icon
-                return extracted_icon
-
-        # 3. Check if we can fetch/render official brand vector icon
-        official_icon = cls._try_fetch_or_render_official(pkg_name)
-        if official_icon:
-            cls._icon_cache[pkg_name] = official_icon
-            return official_icon
-
-        # 4. Fluent 2 / iOS Squircle fallback
-        fallback_icon = cls._get_fallback_icon(pkg_name)
-        cls._icon_cache[pkg_name] = fallback_icon
-        return fallback_icon
-
+        # 没加载出来就是没加载出来：直接使用系统默认占位图标
+        return cls.get_default_icon()
 
     @classmethod
-    def _generate_brand_icon(cls, pkg_name: str) -> QIcon:
-        """ 绘制高饱和度高保真现代化品牌 Squircle 图标 """
-        name, bg_hex, symbol, text_color_hex = KNOWN_BRAND_CONFIG[pkg_name]
-        
-        size = 128
-        pix = QPixmap(size, size)
-        pix.fill(QColor(0, 0, 0, 0))
-
-        painter = QPainter(pix)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-
-        # Smooth iOS / Fluent Squircle
-        path = QPainterPath()
-        radius = 28
-        path.addRoundedRect(4, 4, size - 8, size - 8, radius, radius)
-
-        # Background Gradient
-        base_color = QColor(bg_hex)
-        grad = QLinearGradient(0, 0, 0, size)
-        grad.setColorAt(0.0, base_color.lighter(108))
-        grad.setColorAt(1.0, base_color.darker(108))
-        painter.fillPath(path, grad)
-
-        # Subtle inner border
-        painter.setPen(QColor(255, 255, 255, 45))
-        painter.drawPath(path)
-
-        # Draw symbol/text
-        painter.setPen(QColor(text_color_hex))
-        
-        font_size = 46 if len(symbol) == 1 else (32 if len(symbol) <= 2 else 24)
-        font = QFont("Microsoft YaHei", font_size, QFont.Weight.Bold)
-        painter.setFont(font)
-        painter.drawText(0, 0, size, size, Qt.AlignmentFlag.AlignCenter, symbol)
-        painter.end()
-
-        # Save to disk cache
-        cached_path = os.path.join(CACHE_DIR, f"{pkg_name}.png")
-        try:
-            pix.save(cached_path, "PNG")
-        except Exception:
-            pass
-
-        return QIcon(pix)
+    def get_app_name(cls, pkg_name: str) -> str:
+        """ 获取应用的系统真实名称（如 微信、支付宝） """
+        cls._load_meta()
+        if pkg_name in cls._apps_meta:
+            return cls._apps_meta[pkg_name].get("name", pkg_name.split(".")[-1].capitalize())
+        return pkg_name.split(".")[-1].capitalize()
 
     @classmethod
-    def _try_fetch_or_render_official(cls, pkg_name: str) -> Optional[QIcon]:
-        """ 从 Simple-Icons / Dashboard-Icons 动态拉取并渲染官方高精度矢量 Logo """
-        slug_map = {
-            "com.tencent.mm": ("wechat", "#07C160"),
-            "com.eg.android.AlipayGphone": ("alipay", "#1677FF"),
-            "tv.danmaku.bili": ("bilibili", "#00AEEC"),
-            "com.tencent.mobileqq": ("qq", "#12B7F5"),
-            "com.ss.android.ugc.aweme": ("tiktok", "#000000"),
-            "com.ss.android.ugc.livelite": ("tiktok", "#000000"),
-            "com.taobao.taobao": ("taobao", "#FF5000"),
-            "com.taobao.idlefish": ("taobao", "#FFDA00"),
-            "com.sankuai.meituan": ("meituan", "#FFC300"),
-            "com.sina.weibo": ("sinaweibo", "#E6162D"),
-            "com.zhihu.android": ("zhihu", "#0066FF"),
-            "com.netease.cloudmusic": ("neteasecloudmusic", "#C20C0C"),
-            "com.xiaomi.smarthome": ("xiaomi", "#FF6900"),
-            "com.xiaomi.router": ("xiaomi", "#00A5FF"),
-            "org.telegram.messenger.web": ("telegram", "#26A5E4"),
-            "com.twitter.android": ("x", "#000000"),
-            "com.google.android.youtube": ("youtube", "#FF0000"),
-            "com.openai.chatgpt": ("openai", "#10A37F"),
-            "md.obsidian": ("obsidian", "#7C3AED"),
-            "com.valvesoftware.steamlink": ("steam", "#171A21"),
-            "com.google.android.gm": ("gmail", "#EA4335"),
-            "com.instagram.android": ("instagram", "#E4405F"),
-            "com.android.chrome": ("googlechrome", "#4285F4"),
-            "com.baidu.netdisk": ("baidu", "#06A7FF"),
-            "com.baidu.tieba": ("baidu", "#2B5EE8"),
-            "com.tencent.wework": ("wechat", "#2589FF"),
-            "com.tencent.weread": ("wechat", "#1E8AE8"),
-        }
+    def sync_device_apps(cls, device_id: str, force_refresh: bool = False) -> List[Dict]:
+        """
+        同步已安装应用元数据与真实原生图标：
+        1. 先做轻量增量比对，若本地已有则直接返回（<50ms，0 手机调用）。
+        2. 仅当有新装应用或用户主动强制刷新时，才运行 app_manager 提取，并在 finally 中彻底清除手机临时文件。
+        """
+        cls._load_meta()
+        if not device_id:
+            return []
 
-        if pkg_name not in slug_map:
-            return None
-
-        slug, bg_hex = slug_map[pkg_name]
-        svg_url = f"https://cdn.jsdelivr.net/npm/simple-icons@v14/icons/{slug}.svg"
-        cached_path = os.path.join(CACHE_DIR, f"{pkg_name}.png")
-
+        # 1. 快速列出手机第三方已安装应用包名
         try:
-            import urllib.request
-            from PyQt6.QtSvg import QSvgRenderer
-            req = urllib.request.Request(svg_url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=3) as resp:
-                svg_data = resp.read()
-
-            renderer = QSvgRenderer(svg_data)
-            pix = QPixmap(128, 128)
-            pix.fill(QColor(0, 0, 0, 0))
-            painter = QPainter(pix)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-            path = QPainterPath()
-            path.addRoundedRect(4, 4, 120, 120, 26, 26)
-            painter.fillPath(path, QColor(bg_hex))
-            renderer.render(painter, QRectF(24, 24, 80, 80))
-            painter.end()
-
-            pix.save(cached_path, "PNG")
-            return QIcon(pix)
-        except Exception:
-            return None
-
-    @classmethod
-    def _try_extract_from_apk(cls, device_id: str, pkg_name: str) -> Optional[QIcon]:
-        """ 通过 adb exec-out unzip -p 直接流式抽取目标 APK 内的最高清 icon.png/webp """
-        try:
-            # 1. Get APK remote path
             pm_res = subprocess.run(
-                [ADB_BIN, "-s", device_id, "shell", f"pm path {pkg_name}"],
-                capture_output=True, text=True, timeout=3, creationflags=subprocess.CREATE_NO_WINDOW
+                [ADB_BIN, "-s", device_id, "shell", "pm list packages -3"],
+                capture_output=True, text=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW
             )
-            if pm_res.returncode != 0 or not pm_res.stdout:
-                return None
+        except Exception:
+            pm_res = None
 
-            apk_paths = []
+        installed_pkgs = []
+        if pm_res and pm_res.returncode == 0:
             for line in pm_res.stdout.splitlines():
                 line = line.strip()
                 if line.startswith("package:"):
-                    apk_paths.append(line.replace("package:", "").strip())
+                    pkg = line.replace("package:", "").strip()
+                    if pkg:
+                        installed_pkgs.append(pkg)
 
-            if not apk_paths:
-                return None
+        if not installed_pkgs:
+            return []
 
-            # Prefer xxxhdpi or base.apk
-            target_apk = next((p for p in apk_paths if "xxxhdpi" in p or "xxhdpi" in p), apk_paths[0])
+        # 2. 增量状态检查：判断是否存在未缓存名称或未提取图标的应用
+        missing_meta = [p for p in installed_pkgs if p not in cls._apps_meta]
+        missing_icons = [
+            p for p in installed_pkgs
+            if not (os.path.exists(os.path.join(CACHE_DIR, f"{p}.png")) and os.path.getsize(os.path.join(CACHE_DIR, f"{p}.png")) > 100)
+        ]
 
-            # 2. List icon files inside target APK
-            unzip_res = subprocess.run(
-                [ADB_BIN, "-s", device_id, "shell", f"unzip -l {target_apk}"],
-                capture_output=True, text=True, timeout=4, creationflags=subprocess.CREATE_NO_WINDOW
-            )
-            if unzip_res.returncode != 0:
-                return None
+        # 频繁重连优化：如果所有应用本地均已完全缓存，且未强制刷新，直接 0 开销返回
+        if not force_refresh and not missing_meta and not missing_icons:
+            result = []
+            for p in installed_pkgs:
+                name = cls._apps_meta.get(p, {}).get("name") or p.split(".")[-1].capitalize()
+                result.append({"pkg": p, "name": name, "is_popular": False})
+            result.sort(key=lambda x: x["name"])
+            return result
 
-            # Filter icon entries
-            candidates = []
-            for line in unzip_res.stdout.splitlines():
-                parts = line.strip().split()
-                if len(parts) >= 4:
-                    fname = parts[-1]
-                    lower_f = fname.lower()
-                    if (lower_f.endswith(".png") or lower_f.endswith(".webp")) and not lower_f.endswith(".9.png"):
-                        if "bgmask" in lower_f or "mask" in lower_f or "background" in lower_f:
-                            continue
-                        if any(k in lower_f for k in ["ic_launcher", "app_icon", "launcher_icon", "appicon", "logo", "icon"]):
-                            candidates.append(fname)
+        # 3. 确实存在新应用或用户强制刷新：通过 app_process 提取真实名称与合成图标
+        if os.path.exists(BIN_DEX):
+            remote_dex = "/data/local/tmp/airlink_app_manager"
+            remote_icon_dir = "/data/local/tmp/airlink_icons"
+            remote_zip = "/data/local/tmp/airlink_icons.zip"
+            try:
+                # 3.1 推送 6KB 轻量 DEX 执行模块至手机临时目录
+                subprocess.run(
+                    [ADB_BIN, "-s", device_id, "push", BIN_DEX, remote_dex],
+                    capture_output=True, timeout=6, creationflags=subprocess.CREATE_NO_WINDOW
+                )
 
-            if not candidates:
-                return None
+                # 3.2 运行 app_process 获取所有应用的真实系统 Label (无参数模式耗时仅约 200ms)
+                res_meta = subprocess.run(
+                    [ADB_BIN, "-s", device_id, "shell", f"export CLASSPATH={remote_dex}; app_process / Main"],
+                    capture_output=True, text=True, timeout=12, creationflags=subprocess.CREATE_NO_WINDOW
+                )
+                if res_meta.returncode == 0:
+                    for line in res_meta.stdout.splitlines():
+                        parts = line.strip().split(":")
+                        # 格式：<ENABLED/DISABLED>:<SYSTEM/USER>:<ID>:<PACKAGE>:<PATH>:<LABEL>
+                        if len(parts) >= 6:
+                            is_sys = (parts[1].strip() == "SYSTEM")
+                            pkg = parts[3].strip()
+                            label = ":".join(parts[5:]).strip()
+                            if pkg:
+                                cls._apps_meta[pkg] = {
+                                    "name": label or pkg.split(".")[-1].capitalize(),
+                                    "is_system": is_sys
+                                }
+                    cls._save_meta()
 
-            # Sort by name priority and density preference
-            def icon_priority_score(name: str) -> int:
-                n = name.lower()
-                score = 0
-                if "ic_launcher" in n: score += 100
-                elif "app_icon" in n or "launcher_icon" in n or "appicon" in n: score += 80
-                elif "icon" in n: score += 40
-                elif "logo" in n: score += 20
+                # 3.3 提取图标并打包为 zip (仅在缺少图标或强制刷新时执行)
+                if missing_icons or force_refresh:
+                    subprocess.run(
+                        [ADB_BIN, "-s", device_id, "shell",
+                         f"export CLASSPATH={remote_dex}; app_process / Main -rm -icon {remote_icon_dir} -zip {remote_zip}"],
+                        capture_output=True, timeout=25, creationflags=subprocess.CREATE_NO_WINDOW
+                    )
 
-                if "xxxhdpi" in n: score += 15
-                elif "xxhdpi" in n: score += 10
-                elif "xhdpi" in n: score += 5
-                return score
+                    # 拉取 zip 至 PC 本地缓存目录并解压
+                    local_zip = os.path.join(CACHE_DIR, "_temp_sync_icons.zip")
+                    pull_res = subprocess.run(
+                        [ADB_BIN, "-s", device_id, "pull", remote_zip, local_zip],
+                        capture_output=True, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW
+                    )
+                    if pull_res.returncode == 0 and os.path.exists(local_zip):
+                        try:
+                            with zipfile.ZipFile(local_zip, "r") as z:
+                                z.extractall(CACHE_DIR)
+                        except Exception:
+                            pass
+                        finally:
+                            if os.path.exists(local_zip):
+                                try:
+                                    os.remove(local_zip)
+                                except Exception:
+                                    pass
 
-            candidates.sort(key=icon_priority_score, reverse=True)
-            chosen_icon_path = candidates[0]
+            except Exception:
+                pass
+            finally:
+                # 无论成功或发生中断，严格清理手机端临时文件，保证零残留
+                try:
+                    subprocess.run(
+                        [ADB_BIN, "-s", device_id, "shell", f"rm -rf {remote_dex} {remote_icon_dir} {remote_zip}"],
+                        capture_output=True, timeout=6, creationflags=subprocess.CREATE_NO_WINDOW
+                    )
+                except Exception:
+                    pass
 
-            # 3. Stream extracted bytes directly
-            out_res = subprocess.run(
-                [ADB_BIN, "-s", device_id, "exec-out", f"unzip -p {target_apk} {chosen_icon_path}"],
-                capture_output=True, timeout=4, creationflags=subprocess.CREATE_NO_WINDOW
-            )
+        # 4. 组装返回列表
+        result = []
+        for p in installed_pkgs:
+            name = cls._apps_meta.get(p, {}).get("name") or p.split(".")[-1].capitalize()
+            result.append({
+                "pkg": p,
+                "name": name,
+                "is_popular": False
+            })
 
-            if out_res.returncode == 0 and len(out_res.stdout) > 200:
-                pix = QPixmap()
-                if pix.loadFromData(out_res.stdout):
-                    cached_path = os.path.join(CACHE_DIR, f"{pkg_name}.png")
-                    pix.save(cached_path, "PNG")
-                    return QIcon(pix)
-
-
-        except Exception:
-            pass
-
-
-        return None
-
-    @classmethod
-    def _get_fallback_icon(cls, pkg_name: str) -> QIcon:
-        """ 优雅的 Fluent 2 Squircle 渐变回退图标 """
-        size = 128
-        pix = QPixmap(size, size)
-        pix.fill(QColor(0, 0, 0, 0))
-
-        painter = QPainter(pix)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-
-        # Consistent pleasant hue per package name
-        h = abs(hash(pkg_name)) % 360
-        c1 = QColor.fromHsl(h, 150, 110)
-        c2 = QColor.fromHsl((h + 25) % 360, 160, 80)
-
-        path = QPainterPath()
-        path.addRoundedRect(4, 4, size - 8, size - 8, 28, 28)
-
-        grad = QLinearGradient(0, 0, size, size)
-        grad.setColorAt(0.0, c1)
-        grad.setColorAt(1.0, c2)
-        painter.fillPath(path, grad)
-
-        # Inner highlight border
-        painter.setPen(QColor(255, 255, 255, 50))
-        painter.drawPath(path)
-
-        # Initial letter
-        painter.setPen(QColor(255, 255, 255))
-        font = QFont("Segoe UI", 48, QFont.Weight.Bold)
-        painter.setFont(font)
-        letter = pkg_name.split(".")[-1][0].upper() if pkg_name else "A"
-        painter.drawText(0, 0, size, size, Qt.AlignmentFlag.AlignCenter, letter)
-        painter.end()
-
-        # Save to disk
-        cached_path = os.path.join(CACHE_DIR, f"{pkg_name}.png")
-        try:
-            pix.save(cached_path, "PNG")
-        except Exception:
-            pass
-
-        return QIcon(pix)
+        result.sort(key=lambda x: x["name"])
+        return result

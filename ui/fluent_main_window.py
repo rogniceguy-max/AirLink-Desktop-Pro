@@ -458,9 +458,10 @@ class AppLoaderThread(QThread):
     """ 后台异步获取已安装应用列表并在后台预热图标 杜绝阻塞 GUI 主线程 """
     apps_loaded = Signal(list)
 
-    def __init__(self, device_id: str, parent=None):
+    def __init__(self, device_id: str, force_refresh: bool = False, parent=None):
         super().__init__(None)
         self.device_id = device_id
+        self.force_refresh = force_refresh
         self._is_stopped = False
 
     def stop(self):
@@ -470,7 +471,7 @@ class AppLoaderThread(QThread):
         if not self.device_id or self._is_stopped:
             self.apps_loaded.emit([])
             return
-        apps = AdbEngine.get_installed_apps(self.device_id)
+        apps = AdbEngine.get_installed_apps(self.device_id, force_refresh=self.force_refresh)
         if self._is_stopped:
             return
         # 在后台异步线程中预热图标，主线程取用时 0 毫秒
@@ -536,7 +537,7 @@ class AppHubInterface(ScrollArea):
         header_row.addWidget(self.search_input)
 
         self.btn_refresh = PushButton("刷新列表", self.view, FIF.SYNC)
-        self.btn_refresh.clicked.connect(self.main_win.load_installed_apps)
+        self.btn_refresh.clicked.connect(lambda: self.main_win.load_installed_apps(force_refresh=True))
         header_row.addWidget(self.btn_refresh)
 
         self.layout.addLayout(header_row)
@@ -1391,7 +1392,7 @@ class FluentMainWindow(FluentWindow):
     # -------------------------------------------------------------
     # App Hub (异步后台加载与图标预热 0 阻塞)
     # -------------------------------------------------------------
-    def load_installed_apps(self):
+    def load_installed_apps(self, force_refresh: bool = False):
         if not self.selected_device: return
         dev_id = self.selected_device["id"]
 
@@ -1399,7 +1400,7 @@ class FluentMainWindow(FluentWindow):
             return
 
         self.app_hub_interface.show_loading()
-        self.app_loader_thread = AppLoaderThread(dev_id, None)
+        self.app_loader_thread = AppLoaderThread(dev_id, force_refresh=force_refresh, parent=None)
         self.app_loader_thread.apps_loaded.connect(self.on_apps_loaded)
         self.app_loader_thread.start()
 
