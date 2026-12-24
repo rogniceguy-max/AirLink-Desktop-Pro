@@ -1,5 +1,6 @@
 import os
 import re
+import shlex
 import subprocess
 from typing import List, Dict, Tuple, Optional
 
@@ -18,7 +19,7 @@ class FileManager:
             remote_path += "/"
 
         target_flag = ["-s", device_id] if device_id else []
-        cmd = [ADB_BIN] + target_flag + ["shell", f"ls -la '{remote_path}'"]
+        cmd = [ADB_BIN] + target_flag + ["shell", f"ls -la {shlex.quote(remote_path)}"]
 
         try:
             res = subprocess.run(
@@ -141,19 +142,29 @@ class FileManager:
         except Exception as e:
             return False, f"传输异常: {str(e)}"
 
+    _PROTECTED_DELETE_PATHS = {
+        "", "/", "/sdcard", "/storage", "/storage/emulated", "/storage/emulated/0",
+    }
+
     @classmethod
     def delete_remote(cls, device_id: str, remote_path: str) -> Tuple[bool, str]:
         """ 删除手机端指定文件或文件夹 """
+        normalized = remote_path.rstrip("/")
+        if normalized in cls._PROTECTED_DELETE_PATHS:
+            return False, "禁止删除根目录或系统存储挂载点"
+
         target_flag = ["-s", device_id] if device_id else []
-        cmd = [ADB_BIN] + target_flag + ["shell", f"rm -rf '{remote_path}'"]
+        cmd = [ADB_BIN] + target_flag + ["shell", f"rm -rf -- {shlex.quote(remote_path)}"]
 
         try:
             res = subprocess.run(
                 cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=5,
-                creationflags=subprocess.CREATE_NO_WINDOW
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
             )
             if res.returncode == 0:
                 return True, "已删除"

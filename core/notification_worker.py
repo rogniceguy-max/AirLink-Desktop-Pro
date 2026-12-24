@@ -56,10 +56,10 @@ class NotificationWorker(QThread):
             self.notified_history.clear()
 
     def pause(self):
-        pass
+        self.paused = True
 
     def resume(self):
-        pass
+        self.paused = False
 
     def update_device(self, device_id: str):
         if self.device_id != device_id:
@@ -71,7 +71,7 @@ class NotificationWorker(QThread):
     def run(self):
         while self.running:
             # 严格双重门禁：未连接设备或设置未开启时，彻底休眠
-            if not self.device_id or not self.enabled:
+            if not self.device_id or not self.enabled or self.paused:
                 self.msleep(2000)
                 continue
 
