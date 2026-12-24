@@ -21,6 +21,7 @@ cache/thumbnails/
 cache/preview/
 cache/icons/*.png
 cache/apps_meta.json
+cache/settings.json
 cache/icons/temp_*.apk
 
 # IDE & Editor files

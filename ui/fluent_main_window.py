@@ -671,20 +671,7 @@ class PhotoLoaderThread(QThread):
             if self._is_stopped:
                 break
             global_idx = self.start_idx + rel_idx
-            if "screenshot" in name.lower():
-                check_paths = [
-                    f"/sdcard/DCIM/Screenshots/{name}",
-                    f"/sdcard/Pictures/Screenshots/{name}",
-                    f"/sdcard/DCIM/Camera/{name}",
-                    f"/sdcard/Pictures/{name}"
-                ]
-            else:
-                check_paths = [
-                    f"/sdcard/DCIM/Camera/{name}",
-                    f"/sdcard/Pictures/{name}",
-                    f"/sdcard/DCIM/Screenshots/{name}",
-                    f"/sdcard/Pictures/Screenshots/{name}"
-                ]
+            check_paths = MediaHub.resolve_remote_paths(self.device_id, name)
             thumb_local = os.path.join(THUMB_DIR, f"thumb_{name}")
 
 
@@ -826,12 +813,7 @@ class PhotoGalleryInterface(ScrollArea):
             r = global_idx // cols
             c = global_idx % cols
             thumb_local = os.path.join(THUMB_DIR, f"thumb_{name}")
-            check_paths = [
-                f"/sdcard/DCIM/Camera/{name}",
-                f"/sdcard/DCIM/Screenshots/{name}",
-                f"/sdcard/Pictures/Screenshots/{name}",
-                f"/sdcard/Pictures/{name}"
-            ]
+            check_paths = MediaHub.resolve_remote_paths(device_id, name)
             photo_item = {
                 "name": name,
                 "remote_paths": check_paths,
