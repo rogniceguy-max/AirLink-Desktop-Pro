@@ -37,6 +37,7 @@ from ui.fluent_tablet_dialog import TabletAppPickerDialog
 from core.otp_extractor import OtpClipboardGuard
 from core.url_handoff import extract_safe_url, is_pure_url, open_url_on_pc, push_url_to_phone
 from ui.command_palette import CommandPaletteDialog
+from ui.webcam_interface import WebcamInterface
 from ui.theme_tokens import AmbientBackdropWidget, HairlineDivider, TOKENS, build_borderless_qss
 from core.app_paths import (
     APP_AUMID, APP_DISPLAY_NAME, get_settings_path, get_icon_dir, atomic_write_json, get_logger
@@ -1085,6 +1086,10 @@ class FluentMainWindow(FluentWindow):
         self.file_transfer_interface = FileTransferInterface(self, self)
         self.addSubInterface(self.file_transfer_interface, FIF.FOLDER, "文件传输", NavigationItemPosition.TOP)
 
+        # 5. Phone-as-PC-Webcam Prototype
+        self.webcam_interface = WebcamInterface(self, self)
+        self.addSubInterface(self.webcam_interface, FIF.CAMERA, "手机摄像头", NavigationItemPosition.TOP)
+
         # 5. Settings
         self.settings_interface = SettingsInterface(self, self)
         self.addSubInterface(self.settings_interface, FIF.SETTING, "偏好设置", NavigationItemPosition.BOTTOM)
@@ -1150,6 +1155,8 @@ class FluentMainWindow(FluentWindow):
                 self.take_screenshot()
             elif payload == "push_clipboard_url":
                 self.push_url_to_phone_action()
+            elif payload == "open_webcam":
+                self.switchTo(self.webcam_interface)
             elif payload == "open_pair":
                 self.open_pair_dialog()
             elif payload == "toggle_focus":
@@ -1236,6 +1243,7 @@ class FluentMainWindow(FluentWindow):
             self._loaded_device_id = None
             self.workspace_interface.update_device_info(None)
             self.file_transfer_interface.update_device("")
+            self.webcam_interface.update_device("")
             self.clip_worker.update_device("")
             self.notif_worker.update_device("")
             self.bottom_status_bar.update_device(None)
@@ -1258,6 +1266,7 @@ class FluentMainWindow(FluentWindow):
         if need_load:
             self._loaded_device_id = target["id"]
             self.file_transfer_interface.update_device(target["id"])
+            self.webcam_interface.update_device(target["id"])
             self.load_installed_apps()
             self.load_all_photos()
 
@@ -1271,6 +1280,7 @@ class FluentMainWindow(FluentWindow):
         self.clip_worker.update_device(target["id"])
         self.notif_worker.update_device(target["id"])
         self.file_transfer_interface.update_device(target["id"])
+        self.webcam_interface.update_device(target["id"])
         self.workspace_interface.update_device_info(target)
         self.bottom_status_bar.update_device(target)
         self.tray_mgr.update_device(target)
@@ -1762,6 +1772,8 @@ class FluentMainWindow(FluentWindow):
             default_daemon.close_all_connections()
             if hasattr(self, "tray_mgr") and self.tray_mgr:
                 self.tray_mgr.hide(destroy=True)
+            if hasattr(self, "webcam_interface") and self.webcam_interface:
+                self.webcam_interface.stop_webcam()
             if hasattr(self, "session_mgr") and self.session_mgr:
                 self.session_mgr.stop_all()
             if hasattr(self, "transfer_mgr") and self.transfer_mgr:

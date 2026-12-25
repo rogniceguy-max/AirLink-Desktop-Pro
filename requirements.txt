@@ -6,3 +6,7 @@ pyperclip>=1.8.2
 Pillow>=10.0.0
 pywin32>=306
 win11toast>=0.36.0
+# Optional for system-level virtual webcam mode (Mode 2):
+# av>=12.0.0
+# numpy>=1.26.0
+# pyvirtualcam>=0.11.0

@@ -46,6 +46,7 @@ def build_borderless_qss() -> str:
     QWidget#appHubInterface,
     QWidget#photoGalleryInterface,
     QWidget#fileTransferInterface,
+    QWidget#webcamInterface,
     QWidget#settingsInterface,
     QWidget#borderlessCanvas {{
         background-color: {t['bg_canvas']};

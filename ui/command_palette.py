@@ -37,6 +37,7 @@ class CommandPaletteDialog(QDialog):
         ("电脑桌面 / 平板协同", "开启独立高分虚拟桌面窗口", "action", "launch_desktop"),
         ("截屏直存桌面", "将手机当前画面无损保存至电脑桌面", "action", "screenshot"),
         ("发送剪贴板链接到手机", "在手机默认浏览器直接打开当前复制的链接", "action", "push_clipboard_url"),
+        ("手机变电脑摄像头", "打开零 APK 手机镜头取景器与虚拟摄像头面板", "action", "open_webcam"),
         ("无线配对新设备", "打开 Android 无线调试配对窗口", "action", "open_pair"),
         ("切换极简专注模式", "收起或展开左侧极窄导航栏 (Ctrl+S)", "action", "toggle_focus"),
     )
