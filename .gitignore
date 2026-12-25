@@ -39,3 +39,6 @@ $RECYCLE.BIN/
 # Rust & Android helper build artifacts
 rust/airlink-core/target/
 android-helper/build/
+app-tauri/node_modules/
+app-tauri/dist/
+app-tauri/src-tauri/target/

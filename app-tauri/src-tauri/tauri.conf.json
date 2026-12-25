@@ -1,0 +1,33 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "AirLink Pro",
+  "version": "3.0.0",
+  "identifier": "com.airlink.desktop.pro",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "AirLink Pro",
+        "width": 1140,
+        "height": 760,
+        "minWidth": 900,
+        "minHeight": 600,
+        "resizable": true,
+        "backgroundColor": "#0B0B0D",
+        "theme": "Dark"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' http://127.0.0.1:27189; img-src 'self' data: blob: http://127.0.0.1:27189; style-src 'self' 'unsafe-inline'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all"
+  }
+}

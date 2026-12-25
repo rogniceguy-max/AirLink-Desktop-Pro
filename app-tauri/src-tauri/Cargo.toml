@@ -1,0 +1,14 @@
+[package]
+name = "airlink-desktop-pro-tauri"
+version = "3.0.0"
+edition = "2021"
+description = "AirLink Pro cross-platform Tauri 2 shell backed by airlink-core"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+airlink-core = { path = "../../rust/airlink-core" }
