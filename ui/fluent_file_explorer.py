@@ -253,6 +253,12 @@ class FileExplorerWidget(CardWidget):
         if not files:
             return
 
+        if hasattr(self.main_win, "transfer_mgr") and self.main_win.transfer_mgr:
+            for f in files:
+                self.main_win.transfer_mgr.enqueue_upload(self.device_id, f, self.current_path)
+            InfoBar.info("已加入传输队列", f"正在后台上传 {len(files)} 个文件至当前目录", parent=self.main_win, position=InfoBarPosition.TOP_RIGHT, duration=2800)
+            return
+
         count = 0
         for f in files:
             ok, _ = FileManager.push_file(self.device_id, f, self.current_path)
@@ -264,6 +270,10 @@ class FileExplorerWidget(CardWidget):
     def download_file_to_desktop(self, remote_path: str):
         from core.media_hub import MediaHub
         desktop_dir = MediaHub.get_desktop_dir()
+        if hasattr(self.main_win, "transfer_mgr") and self.main_win.transfer_mgr:
+            self.main_win.transfer_mgr.enqueue_download(self.device_id, remote_path, desktop_dir)
+            InfoBar.info("已加入传输队列", f"正在后台下载 {os.path.basename(remote_path)} 至桌面", parent=self.main_win, position=InfoBarPosition.TOP_RIGHT, duration=2800)
+            return
         ok, msg = FileManager.pull_file(self.device_id, remote_path, desktop_dir)
         if ok:
             InfoBar.success("已下载", msg, parent=self.main_win, position=InfoBarPosition.TOP_RIGHT, duration=3000)
@@ -282,12 +292,17 @@ class FileExplorerWidget(CardWidget):
                 InfoBar.warning("打开失败", str(e), parent=self.main_win, position=InfoBarPosition.TOP_RIGHT, duration=2500)
 
     def install_remote_apk(self, remote_path: str):
-        from core.adb_worker import AdbEngine
-        res = AdbEngine.run_cmd(["-s", self.device_id, "shell", f"pm install -r -d '{remote_path}'"])
-        if "Success" in res.stdout:
+        import shlex
+        from core.adb_protocol import default_adb
+        out = ""
+        try:
+            out = default_adb.shell(self.device_id, f"pm install -r -d {shlex.quote(remote_path)}", timeout=60.0)
+        except Exception as e:
+            out = str(e)
+        if "Success" in out:
             InfoBar.success("安装成功", f"APK 已在手机后台成功安装", parent=self.main_win, position=InfoBarPosition.TOP_RIGHT, duration=3500)
         else:
-            InfoBar.error("安装失败", res.stdout or res.stderr, parent=self.main_win, position=InfoBarPosition.TOP_RIGHT, duration=3500)
+            InfoBar.error("安装失败", out, parent=self.main_win, position=InfoBarPosition.TOP_RIGHT, duration=3500)
 
     def delete_entry(self, remote_path: str):
         ok, msg = FileManager.delete_remote(self.device_id, remote_path)
@@ -310,6 +325,17 @@ class FileExplorerWidget(CardWidget):
             return
 
         urls = event.mimeData().urls()
+        if hasattr(self.main_win, "transfer_mgr") and self.main_win.transfer_mgr:
+            queued = 0
+            for u in urls:
+                local_path = u.toLocalFile()
+                if os.path.isfile(local_path):
+                    self.main_win.transfer_mgr.enqueue_upload(self.device_id, local_path, self.current_path)
+                    queued += 1
+            if queued > 0:
+                InfoBar.info("已加入传输队列", f"正在后台向当前目录上传 {queued} 个文件", parent=self.main_win, position=InfoBarPosition.TOP_RIGHT, duration=2800)
+            return
+
         count = 0
         for u in urls:
             local_path = u.toLocalFile()

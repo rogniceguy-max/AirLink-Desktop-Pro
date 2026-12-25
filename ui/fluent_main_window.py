@@ -24,6 +24,9 @@ from core.media_hub import MediaHub
 from core.clipboard_sync import ClipboardSyncWorker
 from core.notification_worker import NotificationWorker
 from core.file_manager import FileManager
+from core.transfer_queue import TransferQueueManager
+from ui.virtual_gallery import VirtualPhotoGalleryInterface
+from ui.tray_and_chrome import BottomStatusBar, TransferQueueDrawer, AirLinkTrayManager
 from core.ime_injector import ImeInjector
 from ui.fluent_pair_dialog import FluentPairDialog
 from ui.fluent_photo_preview import PhotoPreviewDialog
@@ -1116,6 +1119,9 @@ class FluentMainWindow(FluentWindow):
         self.setMinimumSize(880, 580)
 
         self.session_mgr = SessionManager()
+        self.transfer_mgr = TransferQueueManager(self)
+        self._force_quit = False
+        self._tray_hint_shown = False
 
         self.devices: List[Dict] = []
         self.selected_device: Optional[Dict] = None
@@ -1127,6 +1133,20 @@ class FluentMainWindow(FluentWindow):
 
         self.setAcceptDrops(True)
         self.init_interfaces()
+
+        # Unified 28px Bottom Status Bar & Transfer Queue Drawer
+        self.transfer_drawer = TransferQueueDrawer(self.transfer_mgr, self)
+        self.bottom_status_bar = BottomStatusBar(self)
+        self.bottom_status_bar.transfer_pill_clicked.connect(self.toggle_transfer_drawer)
+        if hasattr(self, "widgetLayout") and self.widgetLayout is not None:
+            self.widgetLayout.addWidget(self.bottom_status_bar)
+        self.transfer_mgr.queue_summary_changed.connect(self.bottom_status_bar.update_queue_summary)
+        self.transfer_mgr.task_finished.connect(self._on_transfer_task_finished)
+        self.session_mgr.session_started.connect(self._refresh_session_badge)
+        self.session_mgr.session_closed.connect(self._refresh_session_badge)
+
+        # System Tray Resident Icon & Quick Action Popover
+        self.tray_mgr = AirLinkTrayManager(self)
 
         # Background Device Scanner
         self.scan_worker = DeviceScanWorker(None)
@@ -1144,23 +1164,34 @@ class FluentMainWindow(FluentWindow):
         self.notif_worker.notification_received.connect(self.on_notification_received)
         self.notif_worker.start()
 
-    def closeEvent(self, event):
-        try:
-            if hasattr(self, "scan_worker") and self.scan_worker:
-                self.scan_worker.stop()
-            if hasattr(self, "notif_worker") and self.notif_worker:
-                self.notif_worker.stop()
-            if hasattr(self, "clip_worker") and self.clip_worker:
-                self.clip_worker.stop()
-            if hasattr(self, "app_loader_thread") and self.app_loader_thread:
-                self.app_loader_thread.stop()
-                self.app_loader_thread.quit()
-            if hasattr(self, "photo_indexer_thread") and self.photo_indexer_thread:
-                self.photo_indexer_thread.stop()
-                self.photo_indexer_thread.quit()
-        except Exception:
-            pass
-        super().closeEvent(event)
+    def toggle_transfer_drawer(self):
+        if self.transfer_drawer.isVisible():
+            self.transfer_drawer.hide()
+        else:
+            self.transfer_drawer.show()
+            self.transfer_drawer.raise_()
+            self.transfer_drawer.activateWindow()
+
+    def _on_transfer_task_finished(self, task):
+        if task.status == "done" and task.kind == "upload":
+            if hasattr(self, "file_transfer_interface") and self.file_transfer_interface:
+                self.file_transfer_interface.explorer.refresh()
+        elif task.status == "failed":
+            InfoBar.error("传输失败", f"{task.filename}: {task.message}", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3500)
+
+    def _refresh_session_badge(self, *_args):
+        count = len(self.session_mgr.get_active_sessions())
+        self.bottom_status_bar.update_sessions(count)
+
+    def restore_from_tray(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def quit_application(self):
+        self._force_quit = True
+        self.close()
+        QApplication.instance().quit()
 
     def init_interfaces(self):
         # 1. Workspace
@@ -1172,7 +1203,7 @@ class FluentMainWindow(FluentWindow):
         self.addSubInterface(self.app_hub_interface, FIF.APPLICATION, "应用中心", NavigationItemPosition.TOP)
 
         # 3. Dedicated Photo Gallery
-        self.photo_gallery_interface = PhotoGalleryInterface(self, self)
+        self.photo_gallery_interface = VirtualPhotoGalleryInterface(self, self)
         self.addSubInterface(self.photo_gallery_interface, FIF.PHOTO, "手机相册", NavigationItemPosition.TOP)
 
         # 4. Dedicated File Transfer with Full Android File Explorer
@@ -1205,6 +1236,8 @@ class FluentMainWindow(FluentWindow):
             self.file_transfer_interface.update_device("")
             self.clip_worker.update_device("")
             self.notif_worker.update_device("")
+            self.bottom_status_bar.update_device(None)
+            self.tray_mgr.update_device(None)
             return
 
         current_id = self.selected_device["id"] if self.selected_device else None
@@ -1218,6 +1251,8 @@ class FluentMainWindow(FluentWindow):
         self.file_transfer_interface.update_device(target["id"])
 
         self.workspace_interface.update_device_info(target)
+        self.bottom_status_bar.update_device(target)
+        self.tray_mgr.update_device(target)
 
         if need_load:
             self._loaded_device_id = target["id"]
@@ -1235,6 +1270,8 @@ class FluentMainWindow(FluentWindow):
         self.notif_worker.update_device(target["id"])
         self.file_transfer_interface.update_device(target["id"])
         self.workspace_interface.update_device_info(target)
+        self.bottom_status_bar.update_device(target)
+        self.tray_mgr.update_device(target)
         self.load_installed_apps()
         self.load_all_photos()
 
@@ -1463,6 +1500,9 @@ class FluentMainWindow(FluentWindow):
             InfoBar.warning("提示", "请先连接一台设备", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=2500)
             return
 
+        if self.session_mgr.active_virtual_display_count() >= 3:
+            InfoBar.warning("多开提示", "当前已开启 3 个及以上虚拟应用窗口，过多虚拟屏可能影响手机性能与续航", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3500)
+
         cfg = self.settings_interface.get_config()
         self.session_mgr.start_session(
             device_id=self.selected_device["id"],
@@ -1510,27 +1550,51 @@ class FluentMainWindow(FluentWindow):
             return
 
         urls = event.mimeData().urls()
-        count = len(urls)
         dest_dir = self.file_transfer_interface.explorer.current_path or "/sdcard/Download"
+        queued = 0
         for u in urls:
             local_path = u.toLocalFile()
-            if os.path.exists(local_path):
-                if local_path.lower().endswith(".apk"):
-                    ok, msg = AdbEngine.install_apk(self.selected_device["id"], local_path)
-                else:
-                    ok, msg = FileManager.push_file(self.selected_device["id"], local_path, dest_dir)
+            if os.path.isfile(local_path):
+                self.transfer_mgr.enqueue_upload(self.selected_device["id"], local_path, dest_dir)
+                queued += 1
 
-        InfoBar.success("传输完成", f"已成功向手机推送 {count} 个文件至 {dest_dir}", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3000)
-        self.file_transfer_interface.explorer.refresh()
+        if queued > 0:
+            InfoBar.info("已加入传输队列", f"正在后台向 {dest_dir} 推送 {queued} 个文件，可在底部状态栏查看进度", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3000)
 
     def closeEvent(self, event):
+        # 默认最小化到系统托盘，仅在用户从托盘右键点击“退出”时彻底关闭
+        if not self._force_quit and hasattr(self, "tray_mgr") and self.tray_mgr.tray and self.tray_mgr.tray.isVisible():
+            event.ignore()
+            self.hide()
+            if not self._tray_hint_shown:
+                self._tray_hint_shown = True
+                self.tray_mgr.tray.showMessage(
+                    "AirLink Desktop Pro",
+                    "已最小化至系统托盘并在后台保持连接，左键托盘图标可快速协同。",
+                    self.tray_mgr.tray.MessageIcon.Information,
+                    2500,
+                )
+            return
+
         try:
-            if hasattr(self, "scan_worker") and self.scan_worker.isRunning():
-                self.scan_worker.terminate()
-            if hasattr(self, "clip_worker") and self.clip_worker.isRunning():
-                self.clip_worker.terminate()
-            if hasattr(self, "notif_worker") and self.notif_worker.isRunning():
-                self.notif_worker.terminate()
+            if hasattr(self, "tray_mgr") and self.tray_mgr:
+                self.tray_mgr.hide()
+            if hasattr(self, "transfer_mgr") and self.transfer_mgr:
+                self.transfer_mgr.stop()
+            if hasattr(self, "photo_gallery_interface") and hasattr(self.photo_gallery_interface, "stop_loader"):
+                self.photo_gallery_interface.stop_loader()
+            if hasattr(self, "scan_worker") and self.scan_worker:
+                self.scan_worker.stop()
+            if hasattr(self, "notif_worker") and self.notif_worker:
+                self.notif_worker.stop()
+            if hasattr(self, "clip_worker") and self.clip_worker:
+                self.clip_worker.stop()
+            if hasattr(self, "app_loader_thread") and self.app_loader_thread:
+                self.app_loader_thread.stop()
+                self.app_loader_thread.quit()
+            if hasattr(self, "photo_indexer_thread") and self.photo_indexer_thread:
+                self.photo_indexer_thread.stop()
+                self.photo_indexer_thread.quit()
         except Exception:
             pass
         super().closeEvent(event)
