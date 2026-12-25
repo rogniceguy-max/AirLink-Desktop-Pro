@@ -1,9 +1,5 @@
 """
-System Tray Resident Popover, Unified 28px Bottom Status Bar, and Transfer Queue Drawer (Phase 2).
-
-Strictly follows AGENTS.md rules:
-  - Zero Emoji anywhere in UI strings, menus, or tooltips
-  - Fluent 2 minimalist aesthetics matching Windows 11 Mica
+System Tray Resident Popover, Unified 28px Bottom Status Bar, and Transfer Queue Drawer — Hardened.
 """
 
 import os
@@ -163,24 +159,28 @@ class _TransferRowWidget(CardWidget):
             "QProgressBar::chunk { background: #60a5fa; border-radius: 3px; }"
         )
         layout.addWidget(self.progress)
+        self._cancel_visible = True
         self.refresh(task)
 
     def refresh(self, task: TransferTask):
-        self.progress.setValue(task.progress_percent)
+        pct = task.progress_percent
+        if self.progress.value() != pct:
+            self.progress.setValue(pct)
+        show_cancel = task.status in ("running", "queued")
+        if show_cancel != self._cancel_visible:
+            self._cancel_visible = show_cancel
+            self.btn_cancel.setVisible(show_cancel)
         if task.status == "running":
             spd = f" • {_fmt_bytes(task.speed_bps)}/s" if task.speed_bps > 0 else ""
-            self.lbl_state.setText(f"{task.progress_percent}%{spd}")
-            self.btn_cancel.setVisible(True)
+            self.lbl_state.setText(f"{pct}%{spd}")
         elif task.status == "queued":
             self.lbl_state.setText("等待中")
-            self.btn_cancel.setVisible(True)
         else:
             self.lbl_state.setText(task.message or task.status)
-            self.btn_cancel.setVisible(False)
 
 
 class TransferQueueDrawer(QDialog):
-    """Floating non-blocking transfer queue panel."""
+    """Floating non-blocking transfer queue panel with automatic evicted-row cleanup."""
 
     def __init__(self, queue_mgr: TransferQueueManager, parent=None):
         super().__init__(parent)
@@ -224,6 +224,7 @@ class TransferQueueDrawer(QDialog):
 
         self.queue_mgr.task_added.connect(self._on_task_added)
         self.queue_mgr.task_updated.connect(self._on_task_updated)
+        self.queue_mgr.task_evicted.connect(self._on_task_evicted)
 
         for t in self.queue_mgr.tasks():
             self._on_task_added(t)
@@ -241,6 +242,13 @@ class TransferQueueDrawer(QDialog):
         row = self._rows.get(task.task_id)
         if row:
             row.refresh(task)
+
+    def _on_task_evicted(self, task_id: str):
+        w = self._rows.pop(task_id, None)
+        if w is not None:
+            self.list_layout.removeWidget(w)
+            w.deleteLater()
+        self.lbl_empty.setVisible(len(self._rows) == 0)
 
     def _clear_completed(self):
         self.queue_mgr.clear_completed()
@@ -404,7 +412,11 @@ class AirLinkTrayManager:
             else:
                 self.tray.setToolTip("AirLink Desktop Pro (未连接)")
 
-    def hide(self):
-        self.popover.hide()
+    def hide(self, destroy: bool = False):
+        if self.popover is not None:
+            self.popover.hide()
+            if destroy:
+                self.popover.close()
+                self.popover.deleteLater()
         if self.tray:
             self.tray.hide()

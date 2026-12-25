@@ -12,12 +12,12 @@ import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
-import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
@@ -26,9 +26,11 @@ import android.util.Size;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -38,20 +40,25 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * AirLink Persistent On-Device `app_process` Helper Daemon (Zero Permanent APK).
+ * AirLink Persistent On-Device `app_process` Helper Daemon (Performance-Hardened).
  *
- * Deployed once to `/data/local/tmp/airlink-helper-<sha256>.dex` with `chmod 444`
- * (required on Android 14+ / API 34+ to avoid Writable DEX SecurityException).
- *
- * Wire protocol over `localabstract:airlink_daemon` (big-endian):
- *   Request:  [1B cmd_id][4B payload_len][payload]
- *   Response: [1B status][4B payload_len][payload]
+ * Hardening applied:
+ *  - Persistent multi-frame connection loop in `handleClient` (zero handshake-per-RPC overhead)
+ *  - `CMD_LOAD_THUMBS_BATCH` (0x09) for 1-RPC gallery page thumbnail loading
+ *  - `try / finally { bmp.recycle(); }` eliminating native Bitmap leaks
+ *  - Bounded ThreadPoolExecutor (4..8 workers) + dedicated async clipboard broadcaster
+ *  - Wire frame length upper-bound validation (16 MiB)
+ *  - Android 11+ `MediaStore` RELATIVE_PATH fallback + API 26+ SQL LIMIT Bundle
  */
 public final class AirLinkHelper {
     private static final String SOCKET_NAME = "airlink_daemon";
+    private static final int MAX_FRAME_BYTES = 16 * 1024 * 1024;
 
     private static final int CMD_PING = 0x01;
     private static final int CMD_LIST_APPS = 0x02;
@@ -61,15 +68,27 @@ public final class AirLinkHelper {
     private static final int CMD_CLIP_GET = 0x06;
     private static final int CMD_CLIP_SET = 0x07;
     private static final int CMD_CLIP_SUBSCRIBE = 0x08;
+    private static final int CMD_LOAD_THUMBS_BATCH = 0x09;
 
     private static final int STATUS_OK = 0x00;
     private static final int STATUS_ERR = 0x01;
+
+    private static final class ClipSubscriber {
+        final LocalSocket socket;
+        final DataOutputStream out;
+
+        ClipSubscriber(LocalSocket socket, DataOutputStream out) {
+            this.socket = socket;
+            this.out = out;
+        }
+    }
 
     private static Context sShellContext;
     private static Handler sMainHandler;
     private static ClipboardManager sClipboardManager;
     private static final AtomicBoolean sSuppressClipEcho = new AtomicBoolean(false);
-    private static final CopyOnWriteArrayList<DataOutputStream> sClipSubscribers = new CopyOnWriteArrayList<>();
+    private static final CopyOnWriteArrayList<ClipSubscriber> sClipSubscribers = new CopyOnWriteArrayList<>();
+    private static final ExecutorService sClipBroadcastPool = Executors.newSingleThreadExecutor();
 
     public static void main(String[] args) {
         int exitCode = 0;
@@ -88,21 +107,16 @@ public final class AirLinkHelper {
             t.printStackTrace(System.err);
             exitCode = 1;
         } finally {
-            // Explicit exit so lingering Binder threads never keep app_process hung
             System.exit(exitCode);
         }
     }
 
-    /**
-     * Build a uid-2000 `com.android.shell` FakeContext compatible with Android 11-16 & HyperOS.
-     */
     private static Context createShellContext() throws Exception {
         Class<?> activityThreadClass = Class.forName("android.app.ActivityThread");
         Method systemMain = activityThreadClass.getDeclaredMethod("systemMain");
         systemMain.setAccessible(true);
         Object activityThread = systemMain.invoke(null);
 
-        // Android 14+ / HyperOS: ensure ConfigurationController is initialized before getSystemContext
         try {
             Method fillConfig = activityThreadClass.getDeclaredMethod("fillConfigurationController");
             fillConfig.setAccessible(true);
@@ -147,18 +161,25 @@ public final class AirLinkHelper {
                 if (sSuppressClipEcho.compareAndSet(true, false)) {
                     return;
                 }
-                String text = readClipboardText();
-                if (text == null || text.isEmpty()) return;
-                byte[] payload = text.getBytes(StandardCharsets.UTF_8);
-                for (DataOutputStream out : sClipSubscribers) {
-                    try {
-                        synchronized (out) {
-                            writeFrame(out, STATUS_OK, payload);
+                final String text = readClipboardText();
+                if (text == null || text.isEmpty() || sClipSubscribers.isEmpty()) return;
+                final byte[] payload = text.getBytes(StandardCharsets.UTF_8);
+                // Dispatch off the main Looper thread so slow subscribers never stall writeClipboardText
+                sClipBroadcastPool.execute(() -> {
+                    for (ClipSubscriber sub : sClipSubscribers) {
+                        try {
+                            synchronized (sub.out) {
+                                writeFrame(sub.out, STATUS_OK, payload);
+                            }
+                        } catch (IOException e) {
+                            sClipSubscribers.remove(sub);
+                            try {
+                                sub.socket.close();
+                            } catch (IOException ignored) {
+                            }
                         }
-                    } catch (IOException e) {
-                        sClipSubscribers.remove(out);
                     }
-                }
+                });
             });
         } catch (Throwable ignored) {
         }
@@ -216,14 +237,23 @@ public final class AirLinkHelper {
     }
 
     private static void runServerLoop() {
-        ExecutorService pool = Executors.newCachedThreadPool();
+        // Bounded RPC pool (4..8 threads) + separate subscriber threads
+        ExecutorService rpcPool = new ThreadPoolExecutor(
+                4,
+                8,
+                30L,
+                TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(64),
+                new ThreadPoolExecutor.CallerRunsPolicy()
+        );
         try (LocalServerSocket server = new LocalServerSocket(SOCKET_NAME)) {
             while (true) {
                 LocalSocket client = server.accept();
-                pool.execute(() -> handleClient(client));
+                rpcPool.execute(() -> handleClient(client));
             }
         } catch (IOException e) {
             e.printStackTrace(System.err);
+            rpcPool.shutdownNow();
             System.exit(1);
         }
     }
@@ -233,52 +263,70 @@ public final class AirLinkHelper {
             DataInputStream in = new DataInputStream(sock.getInputStream());
             DataOutputStream out = new DataOutputStream(sock.getOutputStream());
 
-            int cmd = in.readUnsignedByte();
-            int len = in.readInt();
-            byte[] payload = len > 0 ? new byte[len] : new byte[0];
-            if (len > 0) {
-                in.readFully(payload);
-            }
-
-            switch (cmd) {
-                case CMD_PING:
-                    writeFrame(out, STATUS_OK, "PONG".getBytes(StandardCharsets.UTF_8));
-                    break;
-                case CMD_LIST_APPS:
-                    writeFrame(out, STATUS_OK, handleListApps());
-                    break;
-                case CMD_EXTRACT_ICONS:
-                    writeFrame(out, STATUS_OK, handleExtractIcons(payload));
-                    break;
-                case CMD_LIST_PHOTOS:
-                    writeFrame(out, STATUS_OK, handleListPhotos(payload));
-                    break;
-                case CMD_LOAD_THUMB:
-                    writeFrame(out, STATUS_OK, handleLoadThumb(payload));
-                    break;
-                case CMD_CLIP_GET:
-                    writeFrame(out, STATUS_OK, readClipboardText().getBytes(StandardCharsets.UTF_8));
-                    break;
-                case CMD_CLIP_SET: {
-                    String text = new String(payload, StandardCharsets.UTF_8);
-                    boolean ok = writeClipboardText(text);
-                    writeFrame(out, ok ? STATUS_OK : STATUS_ERR, new byte[0]);
+            // Persistent multi-frame loop: reuse the same LocalSocket across sequential RPCs
+            while (true) {
+                final int cmd;
+                final int len;
+                try {
+                    cmd = in.readUnsignedByte();
+                    len = in.readInt();
+                } catch (EOFException eof) {
                     break;
                 }
-                case CMD_CLIP_SUBSCRIBE:
-                    sClipSubscribers.add(out);
-                    try {
-                        // Block until desktop disconnects
-                        while (in.read() != -1) {
-                            // keep-alive drain
-                        }
-                    } finally {
-                        sClipSubscribers.remove(out);
+
+                if (len < 0 || len > MAX_FRAME_BYTES) {
+                    writeFrame(out, STATUS_ERR, "FRAME_TOO_LARGE".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                byte[] payload = len > 0 ? new byte[len] : new byte[0];
+                if (len > 0) {
+                    in.readFully(payload);
+                }
+
+                switch (cmd) {
+                    case CMD_PING:
+                        writeFrame(out, STATUS_OK, "PONG".getBytes(StandardCharsets.UTF_8));
+                        break;
+                    case CMD_LIST_APPS:
+                        writeFrame(out, STATUS_OK, handleListApps());
+                        break;
+                    case CMD_EXTRACT_ICONS:
+                        writeFrame(out, STATUS_OK, handleExtractIcons(payload));
+                        break;
+                    case CMD_LIST_PHOTOS:
+                        writeFrame(out, STATUS_OK, handleListPhotos(payload));
+                        break;
+                    case CMD_LOAD_THUMB:
+                        writeFrame(out, STATUS_OK, handleLoadThumb(payload));
+                        break;
+                    case CMD_LOAD_THUMBS_BATCH:
+                        writeFrame(out, STATUS_OK, handleLoadThumbsBatch(payload));
+                        break;
+                    case CMD_CLIP_GET:
+                        writeFrame(out, STATUS_OK, readClipboardText().getBytes(StandardCharsets.UTF_8));
+                        break;
+                    case CMD_CLIP_SET: {
+                        String text = new String(payload, StandardCharsets.UTF_8);
+                        boolean ok = writeClipboardText(text);
+                        writeFrame(out, ok ? STATUS_OK : STATUS_ERR, new byte[0]);
+                        break;
                     }
-                    break;
-                default:
-                    writeFrame(out, STATUS_ERR, "UNKNOWN_CMD".getBytes(StandardCharsets.UTF_8));
-                    break;
+                    case CMD_CLIP_SUBSCRIBE: {
+                        ClipSubscriber sub = new ClipSubscriber(sock, out);
+                        sClipSubscribers.add(sub);
+                        try {
+                            while (in.read() != -1) {
+                                // wait until client disconnects
+                            }
+                        } finally {
+                            sClipSubscribers.remove(sub);
+                        }
+                        return;
+                    }
+                    default:
+                        writeFrame(out, STATUS_ERR, "UNKNOWN_CMD".getBytes(StandardCharsets.UTF_8));
+                        break;
+                }
             }
         } catch (Throwable ignored) {
         }
@@ -330,6 +378,7 @@ public final class AirLinkHelper {
             String pkg = pkgs.getString(i);
             try {
                 Drawable drawable = pm.getApplicationIcon(pkg);
+                if (drawable == null) continue;
                 byte[] webp = encodeDrawableWebp(drawable, sizePx, 82);
                 if (webp != null && webp.length > 0) {
                     validPkgs.add(pkg);
@@ -357,58 +406,88 @@ public final class AirLinkHelper {
     @SuppressWarnings("deprecation")
     private static byte[] encodeDrawableWebp(Drawable drawable, int sizePx, int quality) {
         Bitmap bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888);
-        Canvas canvas = new Canvas(bmp);
-        if (drawable instanceof BitmapDrawable && ((BitmapDrawable) drawable).getBitmap() != null) {
+        try {
+            Canvas canvas = new Canvas(bmp);
             drawable.setBounds(0, 0, sizePx, sizePx);
             drawable.draw(canvas);
-        } else {
-            // Handles AdaptiveIconDrawable cleanly via system Canvas rasterization
-            drawable.setBounds(0, 0, sizePx, sizePx);
-            drawable.draw(canvas);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            Bitmap.CompressFormat fmt = Build.VERSION.SDK_INT >= 30
+                    ? Bitmap.CompressFormat.WEBP_LOSSY
+                    : Bitmap.CompressFormat.WEBP;
+            if (!bmp.compress(fmt, quality, out)) {
+                return new byte[0];
+            }
+            return out.toByteArray();
+        } finally {
+            bmp.recycle();
         }
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        Bitmap.CompressFormat fmt = Build.VERSION.SDK_INT >= 30
-                ? Bitmap.CompressFormat.WEBP_LOSSY
-                : Bitmap.CompressFormat.WEBP;
-        bmp.compress(fmt, quality, out);
-        bmp.recycle();
-        return out.toByteArray();
     }
 
+    @SuppressWarnings("deprecation")
     private static byte[] handleListPhotos(byte[] reqBytes) throws Exception {
         JSONObject req = new JSONObject(new String(reqBytes, StandardCharsets.UTF_8));
         int limit = Math.max(1, Math.min(500, req.optInt("limit", 100)));
 
         ContentResolver resolver = sShellContext.getContentResolver();
-        String[] projection = new String[] {
-                MediaStore.Images.Media._ID,
-                MediaStore.Images.Media.DISPLAY_NAME,
-                MediaStore.Images.Media.DATA,
-                MediaStore.Images.Media.DATE_MODIFIED,
-                MediaStore.Images.Media.SIZE
-        };
-        String selection = Build.VERSION.SDK_INT >= 29
-                ? MediaStore.Images.Media.IS_PENDING + "=0"
-                : null;
-        String sortOrder = MediaStore.Images.Media.DATE_MODIFIED + " DESC";
+        List<String> proj = new ArrayList<>();
+        proj.add(MediaStore.Images.Media._ID);
+        proj.add(MediaStore.Images.Media.DISPLAY_NAME);
+        proj.add(MediaStore.Images.Media.DATA);
+        proj.add(MediaStore.Images.Media.DATE_MODIFIED);
+        proj.add(MediaStore.Images.Media.SIZE);
+        boolean hasRelPath = Build.VERSION.SDK_INT >= 29;
+        if (hasRelPath) {
+            proj.add(MediaStore.Images.Media.RELATIVE_PATH);
+        }
+
+        Cursor c;
+        if (Build.VERSION.SDK_INT >= 26) {
+            Bundle queryArgs = new Bundle();
+            queryArgs.putInt(ContentResolver.QUERY_ARG_LIMIT, limit);
+            queryArgs.putStringArray(
+                    ContentResolver.QUERY_ARG_SORT_COLUMNS,
+                    new String[] { MediaStore.Images.Media.DATE_MODIFIED }
+            );
+            queryArgs.putInt(ContentResolver.QUERY_ARG_SORT_DIRECTION, ContentResolver.QUERY_SORT_DIRECTION_DESCENDING);
+            if (Build.VERSION.SDK_INT >= 29) {
+                queryArgs.putString(ContentResolver.QUERY_ARG_SQL_SELECTION, MediaStore.Images.Media.IS_PENDING + "=0");
+            }
+            c = resolver.query(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    proj.toArray(new String[0]),
+                    queryArgs,
+                    null
+            );
+        } else {
+            c = resolver.query(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    proj.toArray(new String[0]),
+                    null,
+                    null,
+                    MediaStore.Images.Media.DATE_MODIFIED + " DESC"
+            );
+        }
 
         JSONArray arr = new JSONArray();
-        try (Cursor c = resolver.query(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                projection,
-                selection,
-                null,
-                sortOrder
-        )) {
-            if (c != null) {
+        try (Cursor cursor = c) {
+            if (cursor != null) {
                 int count = 0;
-                while (c.moveToNext() && count < limit) {
+                while (cursor.moveToNext() && count < limit) {
+                    String name = cursor.getString(1);
+                    if (name == null || name.isEmpty()) continue;
+                    String path = cursor.getString(2);
+                    if ((path == null || path.isEmpty()) && hasRelPath) {
+                        String rel = cursor.getString(5);
+                        if (rel != null && !rel.isEmpty()) {
+                            path = "/storage/emulated/0/" + rel.replaceFirst("^/+", "") + name;
+                        }
+                    }
                     JSONObject item = new JSONObject();
-                    item.put("id", c.getLong(0));
-                    item.put("name", c.getString(1));
-                    item.put("path", c.getString(2));
-                    item.put("mtime", c.getLong(3));
-                    item.put("size", c.getLong(4));
+                    item.put("id", cursor.getLong(0));
+                    item.put("name", name);
+                    item.put("path", path != null ? path : "");
+                    item.put("mtime", cursor.getLong(3));
+                    item.put("size", cursor.getLong(4));
                     arr.put(item);
                     count++;
                 }
@@ -418,25 +497,63 @@ public final class AirLinkHelper {
     }
 
     @SuppressWarnings("deprecation")
+    private static byte[] renderThumbBytes(long mediaId, int sizePx) {
+        Bitmap bmp = null;
+        try {
+            ContentResolver cr = sShellContext.getContentResolver();
+            if (Build.VERSION.SDK_INT >= 29) {
+                Uri uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, mediaId);
+                bmp = cr.loadThumbnail(uri, new Size(sizePx, sizePx), null);
+            } else {
+                bmp = MediaStore.Images.Thumbnails.getThumbnail(
+                        cr, mediaId, MediaStore.Images.Thumbnails.MINI_KIND, null
+                );
+            }
+            if (bmp == null) {
+                return new byte[0];
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            Bitmap.CompressFormat fmt = Build.VERSION.SDK_INT >= 30
+                    ? Bitmap.CompressFormat.WEBP_LOSSY
+                    : Bitmap.CompressFormat.WEBP;
+            if (!bmp.compress(fmt, 78, out)) {
+                return new byte[0];
+            }
+            return out.toByteArray();
+        } catch (Throwable ignored) {
+            return new byte[0];
+        } finally {
+            if (bmp != null) {
+                bmp.recycle();
+            }
+        }
+    }
+
     private static byte[] handleLoadThumb(byte[] reqBytes) throws Exception {
-        DataInputStream dis = new DataInputStream(new java.io.ByteArrayInputStream(reqBytes));
+        DataInputStream dis = new DataInputStream(new ByteArrayInputStream(reqBytes));
         long mediaId = dis.readLong();
         int sizePx = Math.max(64, Math.min(512, dis.readInt()));
+        return renderThumbBytes(mediaId, sizePx);
+    }
 
-        Uri uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, mediaId);
-        Bitmap bmp = null;
-        if (Build.VERSION.SDK_INT >= 29) {
-            bmp = sShellContext.getContentResolver().loadThumbnail(uri, new Size(sizePx, sizePx), null);
+    private static byte[] handleLoadThumbsBatch(byte[] reqBytes) throws Exception {
+        DataInputStream dis = new DataInputStream(new ByteArrayInputStream(reqBytes));
+        int sizePx = Math.max(64, Math.min(512, dis.readInt()));
+        int count = Math.max(0, Math.min(64, dis.readInt()));
+
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        DataOutputStream dos = new DataOutputStream(baos);
+        dos.writeInt(count);
+        for (int i = 0; i < count; i++) {
+            long mediaId = dis.readLong();
+            byte[] webp = renderThumbBytes(mediaId, sizePx);
+            dos.writeLong(mediaId);
+            dos.writeInt(webp.length);
+            if (webp.length > 0) {
+                dos.write(webp);
+            }
         }
-        if (bmp == null) {
-            return new byte[0];
-        }
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        Bitmap.CompressFormat fmt = Build.VERSION.SDK_INT >= 30
-                ? Bitmap.CompressFormat.WEBP_LOSSY
-                : Bitmap.CompressFormat.WEBP;
-        bmp.compress(fmt, 78, out);
-        bmp.recycle();
-        return out.toByteArray();
+        dos.flush();
+        return baos.toByteArray();
     }
 }

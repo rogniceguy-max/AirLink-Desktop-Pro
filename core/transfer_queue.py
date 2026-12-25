@@ -1,15 +1,19 @@
 """
-Non-blocking File Transfer Queue Manager (Phase 2).
+Non-blocking File Transfer Queue Manager — Performance-Hardened.
 
-Handles uploads (`sync: SEND` + `MEDIA_SCANNER_SCAN_FILE`), downloads (`sync: RECV`),
-and APK installs on a dedicated worker thread so the PyQt6 UI never freezes.
-Also holds Windows `SetThreadExecutionState` sleep-prevention while transfers run.
+Fixes applied from audit:
+  - Immediate cancellation via active socket shutdown/close (eliminates 180s hang)
+  - Single-socket `sync_stat_and_recv` for downloads (halves TCP handshakes)
+  - `SetThreadExecutionState(False)` called on the worker thread itself
+  - Thread-safe `TransferTask` state updates and safe eviction (`task_evicted` signal)
+  - Active task cancellation on `stop()`
 """
 
 import ctypes
 import os
 import queue
 import shlex
+import socket
 import sys
 import threading
 import time
@@ -50,6 +54,7 @@ class TransferTask:
     speed_bps: float = 0.0
     created_at: float = field(default_factory=time.time)
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    active_sock: Optional[socket.socket] = field(default=None, repr=False)
 
     @property
     def progress_percent(self) -> int:
@@ -61,12 +66,13 @@ class TransferTask:
 
 
 class TransferQueueManager(QObject):
-    """Background serial/FIFO transfer queue with live progress and cancellation."""
+    """Background FIFO transfer queue with instant cancellation and live progress."""
 
-    task_added = Signal(object)       # TransferTask
-    task_updated = Signal(object)     # TransferTask
-    task_finished = Signal(object)    # TransferTask
-    queue_summary_changed = Signal(int, int)  # active_count, total_count
+    task_added = Signal(object)
+    task_updated = Signal(object)
+    task_finished = Signal(object)
+    task_evicted = Signal(str)
+    queue_summary_changed = Signal(int, int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -118,43 +124,84 @@ class TransferQueueManager(QObject):
         return self._add_task(task)
 
     def _add_task(self, task: TransferTask) -> TransferTask:
+        evicted_ids: List[str] = []
         with self._lock:
             self._tasks[task.task_id] = task
             self._order.append(task.task_id)
-            if len(self._order) > 60:
-                old_id = self._order.pop(0)
-                if old_id in self._tasks and self._tasks[old_id].status in ("done", "failed", "cancelled"):
-                    self._tasks.pop(old_id, None)
+            while len(self._order) > 60:
+                idx = next(
+                    (
+                        i for i, tid in enumerate(self._order)
+                        if self._tasks.get(tid) and self._tasks[tid].status in ("done", "failed", "cancelled")
+                    ),
+                    None,
+                )
+                if idx is None:
+                    break
+                old_id = self._order.pop(idx)
+                self._tasks.pop(old_id, None)
+                evicted_ids.append(old_id)
+
+        for eid in evicted_ids:
+            self.task_evicted.emit(eid)
         self._queue.put(task)
         self.task_added.emit(task)
         self._emit_summary()
         return task
 
+    @staticmethod
+    def _abort_socket(sock: Optional[socket.socket]) -> None:
+        if sock is None:
+            return
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            sock.close()
+        except Exception:
+            pass
+
     def cancel_task(self, task_id: str) -> None:
+        sock_to_abort: Optional[socket.socket] = None
+        emit_now = False
         with self._lock:
             task = self._tasks.get(task_id)
-        if not task:
-            return
-        task.cancel_event.set()
-        if task.status == "queued":
-            task.status = "cancelled"
-            task.message = "已取消"
+            if not task:
+                return
+            task.cancel_event.set()
+            sock_to_abort = task.active_sock
+            if task.status == "queued":
+                task.status = "cancelled"
+                task.message = "已取消"
+                emit_now = True
+
+        if sock_to_abort is not None:
+            self._abort_socket(sock_to_abort)
+        if emit_now:
             self.task_updated.emit(task)
             self._emit_summary()
 
     def clear_completed(self) -> None:
         with self._lock:
-            keep = [tid for tid in self._order if self._tasks.get(tid) and self._tasks[tid].status in ("queued", "running")]
+            keep = [
+                tid for tid in self._order
+                if self._tasks.get(tid) and self._tasks[tid].status in ("queued", "running")
+            ]
             self._tasks = {tid: self._tasks[tid] for tid in keep}
             self._order = keep
         self._emit_summary()
 
     def stop(self) -> None:
         self._stop_event.set()
+        with self._lock:
+            active_tasks = [t for t in self._tasks.values() if t.status in ("queued", "running")]
+        for t in active_tasks:
+            t.cancel_event.set()
+            self._abort_socket(t.active_sock)
         self._queue.put(None)
         if self._worker.is_alive():
-            self._worker.join(timeout=1.5)
-        _set_windows_sleep_inhibit(False)
+            self._worker.join(timeout=2.0)
 
     def _emit_summary(self) -> None:
         with self._lock:
@@ -163,27 +210,40 @@ class TransferQueueManager(QObject):
         self.queue_summary_changed.emit(active, total)
 
     def _run_loop(self) -> None:
-        while not self._stop_event.is_set():
-            try:
-                task = self._queue.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            if task is None:
-                break
-            if task.cancel_event.is_set() or task.status == "cancelled":
-                continue
+        sleep_inhibited = False
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    task = self._queue.get(timeout=0.5)
+                except queue.Empty:
+                    if sleep_inhibited and self.active_count() == 0:
+                        _set_windows_sleep_inhibit(False)
+                        sleep_inhibited = False
+                    continue
+                if task is None:
+                    break
+                if task.cancel_event.is_set() or task.status == "cancelled":
+                    continue
 
-            _set_windows_sleep_inhibit(True)
-            try:
-                self._execute_task(task)
-            finally:
-                if self.active_count() == 0:
-                    _set_windows_sleep_inhibit(False)
-                self._emit_summary()
+                if not sleep_inhibited:
+                    _set_windows_sleep_inhibit(True)
+                    sleep_inhibited = True
+                try:
+                    self._execute_task(task)
+                finally:
+                    self._emit_summary()
+        finally:
+            if sleep_inhibited:
+                _set_windows_sleep_inhibit(False)
+
+    def _set_task_sock(self, task: TransferTask, sock: Optional[socket.socket]) -> None:
+        with self._lock:
+            task.active_sock = sock
 
     def _execute_task(self, task: TransferTask) -> None:
-        task.status = "running"
-        task.message = "传输中..."
+        with self._lock:
+            task.status = "running"
+            task.message = "传输中..."
         self.task_updated.emit(task)
         t0 = time.monotonic()
         last_emit = t0
@@ -191,19 +251,19 @@ class TransferQueueManager(QObject):
         try:
             if task.kind == "install_apk":
                 ok, msg = AdbEngine.install_apk(task.device_id, task.local_path)
-                task.status = "done" if ok else "failed"
-                task.done_bytes = task.total_bytes if ok else 0
-                task.message = "安装完成" if ok else (msg or "安装失败")
+                with self._lock:
+                    task.status = "done" if ok else "failed"
+                    task.done_bytes = task.total_bytes if ok else 0
+                    task.message = "安装完成" if ok else (msg or "安装失败")
             elif task.kind == "upload":
                 def _on_send(done: int, total: int):
                     nonlocal last_emit
-                    if task.cancel_event.is_set():
-                        raise InterruptedError("cancelled")
-                    task.done_bytes = done
-                    task.total_bytes = total
                     now = time.monotonic()
                     dt = max(0.05, now - t0)
-                    task.speed_bps = done / dt
+                    with self._lock:
+                        task.done_bytes = done
+                        task.total_bytes = total
+                        task.speed_bps = done / dt
                     if now - last_emit >= 0.12:
                         last_emit = now
                         self.task_updated.emit(task)
@@ -212,8 +272,10 @@ class TransferQueueManager(QObject):
                     task.device_id,
                     task.local_path,
                     task.remote_path,
-                    timeout=180.0,
+                    timeout=10.0,
                     progress_cb=_on_send,
+                    cancel_event=task.cancel_event,
+                    on_socket=lambda s: self._set_task_sock(task, s),
                 )
                 try:
                     uri = shlex.quote(f"file://{task.remote_path}")
@@ -224,49 +286,57 @@ class TransferQueueManager(QObject):
                     )
                 except Exception:
                     pass
-                task.status = "done"
-                task.done_bytes = task.total_bytes
-                task.message = f"已推送至 {os.path.dirname(task.remote_path)}"
+                with self._lock:
+                    task.status = "done"
+                    task.done_bytes = task.total_bytes
+                    task.message = f"已推送至 {os.path.dirname(task.remote_path)}"
             elif task.kind == "download":
-                stat = default_adb.sync_stat(task.device_id, task.remote_path, timeout=4.0)
-                if stat and stat.get("size"):
-                    task.total_bytes = stat["size"]
-
-                def _on_recv(done: int):
+                def _on_recv(done: int, total: int):
                     nonlocal last_emit
-                    if task.cancel_event.is_set():
-                        raise InterruptedError("cancelled")
-                    task.done_bytes = done
                     now = time.monotonic()
                     dt = max(0.05, now - t0)
-                    task.speed_bps = done / dt
+                    with self._lock:
+                        task.done_bytes = done
+                        if total > 0:
+                            task.total_bytes = total
+                        task.speed_bps = done / dt
                     if now - last_emit >= 0.12:
                         last_emit = now
                         self.task_updated.emit(task)
 
-                written = default_adb.sync_recv(
+                written, total_sz = default_adb.sync_stat_and_recv(
                     task.device_id,
                     task.remote_path,
                     task.local_path,
-                    timeout=180.0,
+                    timeout=10.0,
                     progress_cb=_on_recv,
+                    cancel_event=task.cancel_event,
+                    on_socket=lambda s: self._set_task_sock(task, s),
                 )
-                task.total_bytes = max(task.total_bytes, written)
-                task.done_bytes = written
-                task.status = "done"
-                task.message = f"已下载至 {os.path.dirname(task.local_path)}"
-        except InterruptedError:
-            task.status = "cancelled"
-            task.message = "已取消"
-            part_file = task.local_path + ".part"
-            if os.path.exists(part_file):
-                try:
-                    os.remove(part_file)
-                except OSError:
-                    pass
+                with self._lock:
+                    task.total_bytes = max(task.total_bytes, total_sz)
+                    task.done_bytes = written
+                    task.status = "done"
+                    task.message = f"已下载至 {os.path.dirname(task.local_path)}"
+        except (InterruptedError, OSError) as e:
+            if task.cancel_event.is_set():
+                with self._lock:
+                    task.status = "cancelled"
+                    task.message = "已取消"
+                part_file = task.local_path + ".part"
+                if os.path.exists(part_file):
+                    try:
+                        os.remove(part_file)
+                    except OSError:
+                        pass
+            else:
+                with self._lock:
+                    task.status = "failed"
+                    task.message = str(e)[:80]
         except Exception as e:
-            task.status = "failed"
-            task.message = str(e)[:80]
+            with self._lock:
+                task.status = "failed"
+                task.message = str(e)[:80]
 
         self.task_updated.emit(task)
         self.task_finished.emit(task)

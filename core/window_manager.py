@@ -3,8 +3,9 @@ import os
 import subprocess
 import sys
 import time
-from typing import Dict, List, Optional, Tuple
-from PyQt6.QtCore import QObject, pyqtSignal as Signal
+import uuid
+from typing import Dict, List, Optional
+from PyQt6.QtCore import QObject, QTimer, pyqtSignal as Signal
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(__file__))
 SCRCPY_BIN = os.path.join(PROJECT_ROOT, "bin", "scrcpy.exe")
@@ -15,7 +16,6 @@ _CREATION_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def _focus_window_by_pid(pid: int) -> bool:
-    """Bring an existing Windows SDL3/scrcpy top-level window for `pid` to the foreground."""
     if sys.platform != "win32" or not pid:
         return False
     try:
@@ -46,25 +46,30 @@ def _focus_window_by_pid(pid: int) -> bool:
 
 class SessionManager(QObject):
     """
-    Scrcpy 独立悬浮窗口生命周期管理（Phase 2 升级版）：
-    - 保持独立原生 SDL3 悬浮窗口（避开跨进程 SetParent 线程锁死与混合 DPI 缩放陷阱）。
-    - 自动防多开：重复点击已打开的应用或主屏时，直接前置激活已有窗口而非重复启动。
-    - 虚拟显示标准化参数：`--no-vd-system-decorations` 与 `--display-ime-policy=local`。
+    Scrcpy 独立悬浮窗口生命周期管理（性能加固版）：
+    - 2s 轻量定时器自动回收已关闭的 scrcpy 进程，确保底部状态栏窗口计数实时准确。
+    - `stop_session` 增加 `wait(1.5)` + `kill()` 兜底，消除孤儿/僵尸进程。
+    - 使用 UUID 会话 ID，避免毫秒级并发冲突。
     """
 
-    session_started = Signal(str, str)  # session_id, title
-    session_closed = Signal(str, int)   # session_id, exit_code
+    session_started = Signal(str, str)
+    session_closed = Signal(str, int)
     log_message = Signal(str)
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, parent=None):
+        super().__init__(parent)
         self.sessions: Dict[str, Dict] = {}
+        self._prune_timer = QTimer(self)
+        self._prune_timer.setInterval(2000)
+        self._prune_timer.timeout.connect(self._prune_exited)
 
     def _prune_exited(self) -> None:
         for sid, s in list(self.sessions.items()):
             if s["proc"].poll() is not None:
                 del self.sessions[sid]
                 self.session_closed.emit(sid, s["proc"].returncode or 0)
+        if not self.sessions and self._prune_timer.isActive():
+            self._prune_timer.stop()
 
     def active_virtual_display_count(self) -> int:
         self._prune_exited()
@@ -93,7 +98,6 @@ class SessionManager(QObject):
         fullscreen: bool = False,
         keyboard_mode: str = "uhid",
     ) -> Optional[str]:
-        # 防多开：若同设备同应用/同主屏已在运行，直接激活前置已有窗口
         existing = self.find_existing_session(device_id, mode, target_app)
         if existing:
             _focus_window_by_pid(existing["proc"].pid)
@@ -101,7 +105,6 @@ class SessionManager(QObject):
             return existing["id"]
 
         args = [SCRCPY_BIN]
-
         if device_id:
             args.extend(["-s", device_id])
 
@@ -151,8 +154,7 @@ class SessionManager(QObject):
             title = f"AirLink 主屏协同 [{device_id}]"
 
         args.append(f"--window-title={title}")
-
-        session_id = f"session_{int(time.time() * 1000)}"
+        session_id = f"session_{uuid.uuid4().hex[:8]}"
 
         try:
             self.log_message.emit(f"[启动] 执行指令: {' '.join(args)}")
@@ -173,6 +175,8 @@ class SessionManager(QObject):
                 "proc": proc,
                 "start_time": time.time(),
             }
+            if not self._prune_timer.isActive():
+                self._prune_timer.start()
 
             self.session_started.emit(session_id, title)
             return session_id
@@ -181,15 +185,24 @@ class SessionManager(QObject):
             return None
 
     def stop_session(self, session_id: str):
-        if session_id in self.sessions:
-            sess = self.sessions[session_id]
-            try:
-                sess["proc"].terminate()
-            except Exception:
-                pass
-            del self.sessions[session_id]
-            self.session_closed.emit(session_id, 0)
-            self.log_message.emit(f"[关闭] 窗口已退出: {sess['title']}")
+        sess = self.sessions.pop(session_id, None)
+        if not sess:
+            return
+        proc = sess["proc"]
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+        except Exception:
+            pass
+        if not self.sessions and self._prune_timer.isActive():
+            self._prune_timer.stop()
+        self.session_closed.emit(session_id, 0)
+        self.log_message.emit(f"[关闭] 窗口已退出: {sess['title']}")
 
     def stop_all(self):
         for sid in list(self.sessions.keys()):

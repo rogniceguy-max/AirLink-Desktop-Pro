@@ -6,17 +6,20 @@ import time
 from typing import Dict, List, Optional, Set, Tuple
 from PyQt6.QtCore import QThread, pyqtSignal as Signal
 
-from core.adb_protocol import ADB_BIN, AdbClient, default_adb
+from core.adb_protocol import ADB_BIN, default_adb
 
 _CREATION_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_RE_INET = re.compile(r"inet\s+(\d+\.\d+\.\d+\.\d+)")
+_RE_SRC = re.compile(r"src\s+(\d+\.\d+\.\d+\.\d+)")
+_RE_LEVEL = re.compile(r"level:\s*(\d+)", re.I)
+_RE_STATUS = re.compile(r"status:\s*(\d+)", re.I)
 
 
 class AdbEngine:
     """
-    ADB 引擎（Phase 1 升级版）：
-    - 热路径（设备发现、属性/电量探测、mDNS、TCP 连接、文件上传）全面切换为直连
-      127.0.0.1:5037 TCP 协议，消除周期性 adb.exe 子进程拉起。
-    - 保留 `run_cmd` 兜底供 `adb pair` / `adb install` 等特殊命令使用。
+    ADB 引擎（性能加固版）：
+    - `_static_prop_cache` 加锁保护，仅在 `getprop` 成功时写入，断线自动失效。
+    - 显式断开无线设备时同步通知看门狗停止自动重连。
     """
 
     @staticmethod
@@ -36,17 +39,21 @@ class AdbEngine:
         except Exception as e:
             return subprocess.CompletedProcess(args, 1, "", str(e))
 
+    _cache_lock = threading.Lock()
     _static_prop_cache: Dict[str, Dict] = {}
+    _manually_disconnected_ips: Set[str] = set()
 
     @classmethod
     def _parse_devices_output(cls, raw: str, active_id: str = "") -> List[Dict]:
         devices: List[Dict] = []
+        seen_online: Set[str] = set()
+
         for line in raw.strip().splitlines():
             line = line.strip()
             if not line or line.startswith("List of devices"):
                 continue
 
-            parts = re.split(r"\s+", line)
+            parts = line.split()
             if len(parts) < 2:
                 continue
 
@@ -62,29 +69,34 @@ class AdbEngine:
             latency_ms = None
 
             if state == "device":
-                if device_id in cls._static_prop_cache:
-                    cached = cls._static_prop_cache[device_id]
+                seen_online.add(device_id)
+                with cls._cache_lock:
+                    cached = dict(cls._static_prop_cache.get(device_id, {}))
+
+                if cached.get("props_ok"):
                     brand = cached.get("brand", "")
                     model = cached.get("model", "")
                     android_ver = cached.get("android_ver", "")
                     if not ip:
                         ip = cached.get("ip")
                 else:
+                    props_ok = False
                     t0 = time.monotonic()
                     try:
                         prop_out = default_adb.shell(
                             device_id,
                             "getprop ro.product.brand; getprop ro.product.model; getprop ro.build.version.release",
-                            timeout=4.0,
+                            timeout=3.5,
                         )
                         latency_ms = max(4, int((time.monotonic() - t0) * 1000))
                         props = [p.strip() for p in prop_out.splitlines() if p.strip()]
-                        if len(props) >= 1:
+                        if props:
+                            props_ok = True
                             brand = props[0]
-                        if len(props) >= 2:
-                            model = props[1]
-                        if len(props) >= 3:
-                            android_ver = props[2]
+                            if len(props) >= 2:
+                                model = props[1]
+                            if len(props) >= 3:
+                                android_ver = props[2]
                     except Exception:
                         pass
 
@@ -93,46 +105,46 @@ class AdbEngine:
                             ip_out = default_adb.shell(
                                 device_id,
                                 "ip -f inet addr show wlan0 || ip route",
-                                timeout=3.0,
+                                timeout=2.5,
                             )
-                            m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)", ip_out) or re.search(
-                                r"src\s+(\d+\.\d+\.\d+\.\d+)", ip_out
-                            )
+                            m = _RE_INET.search(ip_out) or _RE_SRC.search(ip_out)
                             if m:
                                 ip = m.group(1)
                         except Exception:
                             pass
 
-                    cls._static_prop_cache[device_id] = {
-                        "brand": brand,
-                        "model": model,
-                        "android_ver": android_ver,
-                        "ip": ip,
-                    }
+                    if props_ok:
+                        with cls._cache_lock:
+                            cls._static_prop_cache[device_id] = {
+                                "props_ok": True,
+                                "brand": brand,
+                                "model": model,
+                                "android_ver": android_ver,
+                                "ip": ip,
+                            }
 
                 should_probe = not active_id or device_id == active_id
                 if should_probe:
                     t_ping0 = time.monotonic()
                     try:
-                        b_out = default_adb.shell(device_id, "dumpsys battery", timeout=3.0)
+                        b_out = default_adb.shell(device_id, "dumpsys battery", timeout=2.5)
                         measured_lat = int((time.monotonic() - t_ping0) * 1000)
                         if measured_lat > 0:
                             latency_ms = max(2, measured_lat)
-                        l_m = re.search(r"level:\s*(\d+)", b_out, re.I)
-                        s_m = re.search(r"status:\s*(\d+)", b_out, re.I)
+                        l_m = _RE_LEVEL.search(b_out)
+                        s_m = _RE_STATUS.search(b_out)
                         level = int(l_m.group(1)) if l_m else 100
                         is_charging = int(s_m.group(1)) in (2, 5) if s_m else False
                         battery = {"level": level, "charging": is_charging}
-                        cls._static_prop_cache[device_id]["battery"] = battery
-                        cls._static_prop_cache[device_id]["latency_ms"] = latency_ms
+                        with cls._cache_lock:
+                            cls._static_prop_cache.setdefault(device_id, {})["battery"] = battery
+                            cls._static_prop_cache[device_id]["latency_ms"] = latency_ms
                     except Exception:
-                        cached_bat = cls._static_prop_cache.get(device_id, {})
-                        battery = cached_bat.get("battery", {"level": 100, "charging": False})
-                        latency_ms = cached_bat.get("latency_ms", 20)
+                        battery = cached.get("battery", {"level": 100, "charging": False})
+                        latency_ms = cached.get("latency_ms", 20)
                 else:
-                    cached_bat = cls._static_prop_cache.get(device_id, {})
-                    battery = cached_bat.get("battery", {"level": 100, "charging": False})
-                    latency_ms = cached_bat.get("latency_ms", 20)
+                    battery = cached.get("battery", {"level": 100, "charging": False})
+                    latency_ms = cached.get("latency_ms", 20)
 
             devices.append({
                 "id": device_id,
@@ -145,6 +157,11 @@ class AdbEngine:
                 "battery": battery,
                 "latency_ms": latency_ms or 20,
             })
+
+        # Clear static prop cache for devices no longer online so IP/device changes stay fresh
+        with cls._cache_lock:
+            for stale_id in [k for k in cls._static_prop_cache if k not in seen_online]:
+                cls._static_prop_cache.pop(stale_id, None)
 
         return devices
 
@@ -179,7 +196,7 @@ class AdbEngine:
             return False, f"配对失败: {err_msg}"
 
         conn_target = f"{ip}:{connect_port}" if connect_port else f"{ip}:{pair_port}"
-        ok, msg = cls.connect_tcp(ip, connect_port or pair_port)
+        ok, _ = cls.connect_tcp(ip, connect_port or pair_port)
         if ok:
             return True, f"配对成功并已连接至 {conn_target}"
 
@@ -187,14 +204,18 @@ class AdbEngine:
 
     @classmethod
     def connect_tcp(cls, ip: str, port: str = "5555") -> Tuple[bool, str]:
+        bare_ip = ip.split(":")[0]
+        with cls._cache_lock:
+            cls._manually_disconnected_ips.discard(bare_ip)
+
         target = f"{ip}:{port}" if ":" not in ip else ip
         try:
-            out = default_adb.connect(target, timeout=6.0)
+            out = default_adb.connect(target, timeout=4.0)
             if "connected to" in out or "already connected" in out:
                 return True, f"已成功无线连接至 {target}"
             return False, out or "连接失败，请确认手机已开启无线调试且端口正确"
         except Exception:
-            res = cls.run_cmd(["connect", target], timeout=6)
+            res = cls.run_cmd(["connect", target], timeout=5)
             if "connected to" in res.stdout or "already connected" in res.stdout:
                 return True, f"已成功无线连接至 {target}"
             return False, res.stderr or res.stdout or "连接失败，请确认手机已开启无线调试且端口正确"
@@ -202,13 +223,17 @@ class AdbEngine:
     @classmethod
     def connect_mdns_service(cls, service_name_or_addr: str) -> bool:
         try:
-            out = default_adb.connect(service_name_or_addr, timeout=5.0)
+            out = default_adb.connect(service_name_or_addr, timeout=2.5)
             return "connected to" in out or "already connected" in out
         except Exception:
             return False
 
     @classmethod
     def disconnect_tcp(cls, target: str) -> Tuple[bool, str]:
+        bare_ip = target.split(":")[0]
+        with cls._cache_lock:
+            cls._manually_disconnected_ips.add(bare_ip)
+            cls._static_prop_cache.pop(target, None)
         try:
             out = default_adb.disconnect(target, timeout=4.0)
             return True, out
@@ -231,22 +256,19 @@ class AdbEngine:
 
     @classmethod
     def get_installed_apps(cls, device_id: str, force_refresh: bool = False) -> List[Dict]:
-        """ 通过 IconExtractor 原生同步手机已安装应用及真实系统名称与图标 """
         from core.icon_extractor import IconExtractor
         return IconExtractor.sync_device_apps(device_id, force_refresh=force_refresh)
 
     @classmethod
     def get_app_name(cls, pkg: str) -> str:
-        """ 获取应用的系统真实名称 """
         from core.icon_extractor import IconExtractor
         return IconExtractor.get_app_name(pkg)
 
     @classmethod
     def scan_mdns_devices(cls) -> List[Dict]:
-        """ 扫描局域网内广播的 ADB 无线调试设备 (Android 11+ mDNS 零配置发现) """
         raw = ""
         try:
-            raw = default_adb.mdns_services_raw(timeout=3.0)
+            raw = default_adb.mdns_services_raw(timeout=2.5)
         except Exception:
             res = cls.run_cmd(["mdns", "services"], timeout=3)
             if res.returncode == 0:
@@ -281,7 +303,7 @@ class AdbEngine:
             remote_dir += "/"
         remote_path = remote_dir + os.path.basename(local_path)
         try:
-            default_adb.sync_send(device_id, local_path, remote_path, timeout=60.0)
+            default_adb.sync_send(device_id, local_path, remote_path, timeout=30.0)
             return True, f"已上传: {os.path.basename(local_path)}"
         except Exception:
             res = cls.run_cmd(["-s", device_id, "push", local_path, remote_dir], timeout=60)
@@ -295,11 +317,10 @@ class AdbEngine:
 
 class DeviceScanWorker(QThread):
     """
-    事件驱动设备监听线程（Phase 1）：
-    1. 后台长连 `host:track-devices`：USB/Wi-Fi 上下线毫秒级触发，空闲 CPU ~0%。
-    2. 周期性低频探测活跃设备电量/RTT（每 8s，避免高频刷屏）。
-    3. 内置 mDNS 自动重连看门狗：绕过 adb 37.0.0 `ADB_MDNS_AUTO_CONNECT` 假死 Bug，
-       发现已配对无线设备短暂断线时按指数退避主动调用 `host:connect:<service>`。
+    事件驱动设备监听线程（性能加固版）：
+    - 后台长连 `host:track-devices` 毫秒级触发。
+    - mDNS 自动重连按 IP 键退避（抵抗 Android 11+ 随机 TLS 端口轮换），带最大重试次数上限，
+      且尊重用户主动断开操作，不再阻塞主设备扫描循环。
     """
 
     devices_updated = Signal(list)
@@ -313,7 +334,8 @@ class DeviceScanWorker(QThread):
         self._wake_event = threading.Event()
         self._tracker_thread: Optional[threading.Thread] = None
         self._known_wireless_ips: Set[str] = set()
-        self._reconnect_backoff: Dict[str, Tuple[float, float]] = {}  # addr -> (next_try_ts, delay_s)
+        # ip -> (next_try_ts, delay_s, retry_count)
+        self._reconnect_backoff: Dict[str, Tuple[float, float, int]] = {}
 
     def set_active_device(self, dev_id: str):
         self.active_id = dev_id
@@ -325,39 +347,44 @@ class DeviceScanWorker(QThread):
         online_ids = {d["id"] for d in current_devices if d.get("state") == "device"}
         online_ips = {d.get("ip") for d in current_devices if d.get("state") == "device" and d.get("ip")}
 
+        with AdbEngine._cache_lock:
+            manual_off = set(AdbEngine._manually_disconnected_ips)
+
+        self._known_wireless_ips.difference_update(manual_off)
+
         for d in current_devices:
             if d.get("state") == "device" and d.get("is_wireless") and d.get("ip"):
-                self._known_wireless_ips.add(d["ip"])
-                # Clear backoff for connected IPs
-                for k in list(self._reconnect_backoff.keys()):
-                    if k.startswith(d["ip"] + ":"):
-                        self._reconnect_backoff.pop(k, None)
+                ip = d["ip"]
+                if ip not in manual_off:
+                    self._known_wireless_ips.add(ip)
+                    self._reconnect_backoff.pop(ip, None)
 
         if not self._known_wireless_ips:
             return
 
         now = time.monotonic()
         for svc in mdns_devs:
+            if self._stop_event.is_set():
+                return
             if "_adb-tls-connect._tcp" not in svc.get("service", ""):
                 continue
             ip = svc.get("ip", "")
             addr = svc.get("addr", "")
-            if not ip or ip not in self._known_wireless_ips:
+            if not ip or ip not in self._known_wireless_ips or ip in manual_off:
                 continue
             if ip in online_ips or addr in online_ids:
                 continue
 
-            next_ts, delay = self._reconnect_backoff.get(addr, (0.0, 2.0))
-            if now < next_ts:
+            next_ts, delay, attempts = self._reconnect_backoff.get(ip, (0.0, 2.0, 0))
+            if attempts >= 6 or now < next_ts:
                 continue
 
-            target = svc.get("name") or addr
-            if AdbEngine.connect_mdns_service(target) or AdbEngine.connect_mdns_service(addr):
-                self._reconnect_backoff.pop(addr, None)
+            # Single bounded 2.5s connect attempt (prefer exact ip:port from current mDNS record)
+            if AdbEngine.connect_mdns_service(addr):
+                self._reconnect_backoff.pop(ip, None)
                 self._wake_event.set()
             else:
-                next_delay = min(delay * 2.0, 30.0)
-                self._reconnect_backoff[addr] = (now + delay, next_delay)
+                self._reconnect_backoff[ip] = (now + delay, min(delay * 2.0, 30.0), attempts + 1)
 
     def run(self):
         self._stop_event.clear()
@@ -373,6 +400,8 @@ class DeviceScanWorker(QThread):
         while self.running and not self._stop_event.is_set():
             self._wake_event.clear()
             devices = AdbEngine.get_devices(active_id=self.active_id)
+            if self._stop_event.is_set():
+                break
             self.devices_updated.emit(devices)
 
             now = time.monotonic()
@@ -381,10 +410,10 @@ class DeviceScanWorker(QThread):
             if now - last_mdns_ts >= mdns_interval:
                 last_mdns_ts = now
                 mdns_devs = AdbEngine.scan_mdns_devices()
-                self.mdns_updated.emit(mdns_devs)
-                self._try_mdns_auto_reconnect(devices, mdns_devs)
+                if not self._stop_event.is_set():
+                    self.mdns_updated.emit(mdns_devs)
+                    self._try_mdns_auto_reconnect(devices, mdns_devs)
 
-            # Wait up to 8s for battery/RTT refresh, or wake immediately on host:track-devices push
             self._wake_event.wait(timeout=8.0)
 
     def stop(self):
@@ -393,4 +422,4 @@ class DeviceScanWorker(QThread):
         self._wake_event.set()
         if self._tracker_thread and self._tracker_thread.is_alive():
             self._tracker_thread.join(timeout=1.5)
-        self.wait(2000)
+        self.wait(4000)

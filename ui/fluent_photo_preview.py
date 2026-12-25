@@ -1,19 +1,42 @@
 import os
+import shutil
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QWidget, QSizePolicy
+    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QSizePolicy
 )
-from PyQt6.QtCore import Qt, QPoint
-from PyQt6.QtGui import QPixmap, QCursor
+from PyQt6.QtCore import Qt, QTimer, QSize
+from PyQt6.QtGui import QPixmap, QImageReader
 
 from qfluentwidgets import (
     SubtitleLabel, CaptionLabel, PrimaryPushButton, PushButton,
     CardWidget, FluentIcon as FIF, InfoBar, InfoBarPosition
 )
 
+
+def _load_capped_pixmap(photo_path: str, max_edge: int = 2560) -> QPixmap:
+    """使用 QImageReader 按上限尺寸解码，防止 50MP 原图造成主线程卡顿与 200MB 内存暴涨"""
+    if not photo_path or not os.path.exists(photo_path):
+        return QPixmap()
+    reader = QImageReader(photo_path)
+    reader.setAutoTransform(True)
+    orig_size = reader.size()
+    if orig_size.isValid() and (orig_size.width() > max_edge or orig_size.height() > max_edge):
+        scaled_size = orig_size.scaled(
+            QSize(max_edge, max_edge),
+            Qt.AspectRatioMode.KeepAspectRatio,
+        )
+        reader.setScaledSize(scaled_size)
+    img = reader.read()
+    if img.isNull():
+        return QPixmap(photo_path)
+    return QPixmap.fromImage(img)
+
+
 class PhotoPreviewDialog(QDialog):
-    """ 沉浸式相册大图预览窗口：即点即看高清大图，支持系统打开与保存到桌面 """
+    """沉浸式相册大图预览窗口：即点即看高清大图，支持系统打开与保存到桌面"""
+
     def __init__(self, photo_path: str, photo_name: str, device_id: str, remote_paths: list, parent=None):
         super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.photo_path = photo_path
         self.photo_name = photo_name
         self.device_id = device_id
@@ -44,8 +67,11 @@ class PhotoPreviewDialog(QDialog):
         title_lbl.setStyleSheet("color: #FFFFFF; font-size: 16px; font-weight: 600;")
         header_text.addWidget(title_lbl)
 
-        file_size_mb = os.path.getsize(photo_path) / (1024 * 1024) if os.path.exists(photo_path) else 0
-        subtitle_lbl = CaptionLabel(f"大小: {file_size_mb:.2f} MB • 点击下方按钮可在 Windows 默认查看器中打开", self)
+        file_size_mb = os.path.getsize(photo_path) / (1024 * 1024) if os.path.exists(photo_path) else 0.0
+        subtitle_lbl = CaptionLabel(
+            f"大小: {file_size_mb:.2f} MB · 点击下方按钮可在 Windows 默认查看器中打开",
+            self,
+        )
         subtitle_lbl.setStyleSheet("color: rgba(255, 255, 255, 0.6); font-size: 12px;")
         header_text.addWidget(subtitle_lbl)
 
@@ -69,7 +95,7 @@ class PhotoPreviewDialog(QDialog):
         self.img_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.img_lbl.setStyleSheet("background: transparent; border: none;")
 
-        self.pixmap_original = QPixmap(photo_path)
+        self.pixmap_original = _load_capped_pixmap(photo_path, max_edge=2560)
         img_card_layout.addWidget(self.img_lbl)
         layout.addWidget(self.img_card, stretch=1)
 
@@ -93,22 +119,44 @@ class PhotoPreviewDialog(QDialog):
 
         layout.addLayout(actions_row)
 
-        self.update_image_display()
+        # 防抖平滑缩放定时器：拖动窗口时使用 FastTransformation，停稳 100ms 后平滑重绘
+        self._smooth_timer = QTimer(self)
+        self._smooth_timer.setSingleShot(True)
+        self._smooth_timer.setInterval(100)
+        self._smooth_timer.timeout.connect(lambda: self.update_image_display(smooth=True))
 
-    def update_image_display(self):
-        if not self.pixmap_original.isNull():
-            avail_w = max(400, self.width() - 80)
-            avail_h = max(300, self.height() - 150)
-            scaled = self.pixmap_original.scaled(
-                avail_w, avail_h,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation
-            )
-            self.img_lbl.setPixmap(scaled)
+        self.update_image_display(smooth=True)
+
+    def update_image_display(self, smooth: bool = True):
+        if self.pixmap_original.isNull():
+            return
+        avail_w = max(400, self.width() - 80)
+        avail_h = max(300, self.height() - 150)
+        mode = (
+            Qt.TransformationMode.SmoothTransformation
+            if smooth
+            else Qt.TransformationMode.FastTransformation
+        )
+        scaled = self.pixmap_original.scaled(
+            avail_w,
+            avail_h,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            mode,
+        )
+        self.img_lbl.setPixmap(scaled)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.update_image_display()
+        self.update_image_display(smooth=False)
+        self._smooth_timer.start()
+
+    def closeEvent(self, event):
+        if hasattr(self, "_smooth_timer") and self._smooth_timer:
+            self._smooth_timer.stop()
+        self.pixmap_original = QPixmap()
+        if hasattr(self, "img_lbl") and self.img_lbl:
+            self.img_lbl.clear()
+        super().closeEvent(event)
 
     def open_in_system(self):
         try:
@@ -118,8 +166,36 @@ class PhotoPreviewDialog(QDialog):
 
     def export_to_desktop(self):
         from core.media_hub import MediaHub
-        ok, msg = MediaHub.pull_photo_to_desktop(self.device_id, self.remote_paths, self.photo_name)
-        if ok:
-            InfoBar.success("已导出", msg, parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3000)
-        else:
-            InfoBar.error("导出失败", msg, parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3000)
+        desktop_dir = MediaHub.get_desktop_dir()
+        target_path = os.path.join(desktop_dir, self.photo_name)
+
+        # 本地预览图本身即原图，直接零延迟本地拷贝，杜绝二次阻塞 ADB 拉取
+        if self.photo_path and os.path.exists(self.photo_path):
+            try:
+                shutil.copy2(self.photo_path, target_path)
+                InfoBar.success(
+                    "已导出",
+                    f"已保存至桌面: {self.photo_name}",
+                    parent=self,
+                    position=InfoBarPosition.TOP_RIGHT,
+                    duration=3000,
+                )
+                return
+            except Exception as e:
+                InfoBar.error("导出失败", str(e), parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3000)
+                return
+
+        # 兜底：若本地缓存被清理，交给后台传输队列异步下载
+        parent_win = self.parent()
+        if parent_win and hasattr(parent_win, "transfer_mgr") and parent_win.transfer_mgr and self.remote_paths:
+            parent_win.transfer_mgr.enqueue_download(self.device_id, self.remote_paths[0], desktop_dir)
+            InfoBar.info(
+                "已加入传输队列",
+                f"正在后台保存 {self.photo_name} 至桌面",
+                parent=self,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=2800,
+            )
+            return
+
+        InfoBar.error("导出失败", "本地原图缓存不存在且无可用传输队列", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3000)

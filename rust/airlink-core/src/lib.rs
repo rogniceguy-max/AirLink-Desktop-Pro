@@ -1,16 +1,18 @@
 //! Reusable Rust ADB TCP wire protocol core (`127.0.0.1:5037`).
 //!
-//! Designed with zero external runtime dependencies in its core library so it can
-//! be embedded both as a Python extension (`--features python` via `maturin`)
-//! and directly inside a future Tauri v2 backend without rewriting any protocol code.
+//! Zero external runtime dependencies in core mode; supports both `rlib`
+//! (future Tauri v2) and optional PyO3 extension (`--features python`) with
+//! proper GIL release (`py.allow_threads`).
 
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 pub const SYNC_DATA_MAX: usize = 64 * 1024;
+pub const MAX_SHELL_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_FAIL_MSG_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub enum AdbError {
@@ -65,13 +67,27 @@ impl AdbClient {
         }
     }
 
+    fn resolve_addr(&self) -> Result<SocketAddr, AdbError> {
+        let raw = format!("{}:{}", self.host, self.port);
+        if let Ok(addr) = raw.parse::<SocketAddr>() {
+            return Ok(addr);
+        }
+        raw.to_socket_addrs()?
+            .next()
+            .ok_or_else(|| AdbError::Protocol(format!("could not resolve address: {raw}")))
+    }
+
     fn connect_stream(&self, timeout: Duration) -> Result<TcpStream, AdbError> {
-        let addr: SocketAddr = format!("{}:{}", self.host, self.port)
-            .parse()
-            .map_err(|e| AdbError::Protocol(format!("invalid address: {e}")))?;
-        let stream = TcpStream::connect_timeout(&addr, timeout)?;
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
+        let addr = self.resolve_addr()?;
+        let effective = if timeout.is_zero() {
+            Duration::from_secs(4)
+        } else {
+            timeout
+        };
+        let stream = TcpStream::connect_timeout(&addr, effective)?;
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(effective))?;
+        stream.set_write_timeout(Some(effective))?;
         Ok(stream)
     }
 
@@ -114,18 +130,54 @@ impl AdbClient {
     }
 
     pub fn shell(&self, serial: &str, cmd: &str, timeout: Duration) -> Result<String, AdbError> {
-        let mut stream = self.open_service(serial, &format!("shell:{cmd}"), timeout)?;
+        let effective = if timeout.is_zero() {
+            Duration::from_secs(10)
+        } else {
+            timeout
+        };
+        let deadline = Instant::now() + effective;
+        let mut stream = self.open_service(serial, &format!("shell:{cmd}"), effective)?;
         let mut raw = Vec::new();
-        stream.read_to_end(&mut raw)?;
-        Ok(String::from_utf8_lossy(&raw).replace("\r\n", "\n"))
+        let mut buf = [0u8; 64 * 1024];
+
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(AdbError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "shell total deadline exceeded",
+                )));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let _ = stream.set_read_timeout(Some(remaining));
+            let n = stream.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if raw.len() + n > MAX_SHELL_BYTES {
+                let take = MAX_SHELL_BYTES.saturating_sub(raw.len());
+                raw.extend_from_slice(&buf[..take]);
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+        }
+
+        let s = String::from_utf8_lossy(&raw);
+        if s.contains("\r\n") {
+            Ok(s.replace("\r\n", "\n"))
+        } else {
+            Ok(s.into_owned())
+        }
     }
 
     pub fn sync_stat(&self, serial: &str, remote_path: &str, timeout: Duration) -> Result<Option<SyncStat>, AdbError> {
         let mut stream = self.open_service(serial, "sync:", timeout)?;
         let path_bytes = remote_path.as_bytes();
-        stream.write_all(b"STAT")?;
-        stream.write_all(&(path_bytes.len() as u32).to_le_bytes())?;
-        stream.write_all(path_bytes)?;
+        let mut req = Vec::with_capacity(8 + path_bytes.len());
+        req.extend_from_slice(b"STAT");
+        req.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
+        req.extend_from_slice(path_bytes);
+        stream.write_all(&req)?;
 
         let mut hdr = [0u8; 16];
         stream.read_exact(&mut hdr)?;
@@ -162,24 +214,29 @@ impl AdbClient {
 
         let mut stream = self.open_service(serial, "sync:", timeout)?;
         let spec = format!("{remote_path},{mode}");
-        stream.write_all(b"SEND")?;
-        stream.write_all(&(spec.len() as u32).to_le_bytes())?;
-        stream.write_all(spec.as_bytes())?;
+        let mut send_hdr = Vec::with_capacity(8 + spec.len());
+        send_hdr.extend_from_slice(b"SEND");
+        send_hdr.extend_from_slice(&(spec.len() as u32).to_le_bytes());
+        send_hdr.extend_from_slice(spec.as_bytes());
+        stream.write_all(&send_hdr)?;
 
-        let mut buf = vec![0u8; SYNC_DATA_MAX];
+        // Single preallocated buffer: [b"DATA" (4B) | chunk_len (4B) | payload (up to 64 KiB)]
+        let mut frame = vec![0u8; 8 + SYNC_DATA_MAX];
+        frame[0..4].copy_from_slice(b"DATA");
         let mut total = 0u64;
         loop {
-            let n = file.read(&mut buf)?;
+            let n = file.read(&mut frame[8..])?;
             if n == 0 {
                 break;
             }
-            stream.write_all(b"DATA")?;
-            stream.write_all(&(n as u32).to_le_bytes())?;
-            stream.write_all(&buf[..n])?;
+            frame[4..8].copy_from_slice(&(n as u32).to_le_bytes());
+            stream.write_all(&frame[..8 + n])?;
             total += n as u64;
         }
-        stream.write_all(b"DONE")?;
-        stream.write_all(&mtime.to_le_bytes())?;
+        let mut done_hdr = [0u8; 8];
+        done_hdr[0..4].copy_from_slice(b"DONE");
+        done_hdr[4..8].copy_from_slice(&mtime.to_le_bytes());
+        stream.write_all(&done_hdr)?;
 
         let mut resp = [0u8; 8];
         stream.read_exact(&mut resp)?;
@@ -189,7 +246,8 @@ impl AdbClient {
             return Ok(total);
         }
         if &resp[0..4] == b"FAIL" {
-            let msg_len = u32::from_le_bytes(resp[4..8].try_into().unwrap()) as usize;
+            let msg_len = (u32::from_le_bytes(resp[4..8].try_into().unwrap()) as usize)
+                .min(MAX_FAIL_MSG_BYTES);
             let mut msg = vec![0u8; msg_len];
             stream.read_exact(&mut msg)?;
             return Err(AdbError::Protocol(String::from_utf8_lossy(&msg).into_owned()));
@@ -198,17 +256,24 @@ impl AdbClient {
     }
 }
 
-pub fn encode_packet(payload: &str) -> Vec<u8> {
+pub fn encode_packet(payload: &str) -> Result<Vec<u8>, AdbError> {
     let raw = payload.as_bytes();
+    if raw.len() > 0xFFFF {
+        return Err(AdbError::Protocol(format!(
+            "ADB packet payload too large ({} > 65535 bytes)",
+            raw.len()
+        )));
+    }
     let header = format!("{:04x}", raw.len());
     let mut out = Vec::with_capacity(4 + raw.len());
     out.extend_from_slice(header.as_bytes());
     out.extend_from_slice(raw);
-    out
+    Ok(out)
 }
 
 fn send_packet(stream: &mut TcpStream, payload: &str) -> Result<(), AdbError> {
-    stream.write_all(&encode_packet(payload))?;
+    let pkt = encode_packet(payload)?;
+    stream.write_all(&pkt)?;
     Ok(())
 }
 
@@ -247,18 +312,20 @@ mod py_bindings {
     use pyo3::prelude::*;
 
     #[pyfunction]
-    fn devices_raw(host: &str, port: u16, long_format: bool) -> PyResult<String> {
+    fn devices_raw(py: Python<'_>, host: &str, port: u16, long_format: bool, timeout_ms: u64) -> PyResult<String> {
         let client = AdbClient::new(host, port);
-        client
-            .devices_raw(long_format, Duration::from_secs(4))
+        let timeout = Duration::from_millis(timeout_ms.max(500));
+        py.allow_threads(move || client.devices_raw(long_format, timeout))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
 
     #[pyfunction]
-    fn shell(host: &str, port: u16, serial: &str, cmd: &str, timeout_ms: u64) -> PyResult<String> {
+    fn shell(py: Python<'_>, host: &str, port: u16, serial: &str, cmd: &str, timeout_ms: u64) -> PyResult<String> {
         let client = AdbClient::new(host, port);
-        client
-            .shell(serial, cmd, Duration::from_millis(timeout_ms))
+        let serial_owned = serial.to_string();
+        let cmd_owned = cmd.to_string();
+        let timeout = Duration::from_millis(timeout_ms.max(500));
+        py.allow_threads(move || client.shell(&serial_owned, &cmd_owned, timeout))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
 
@@ -278,7 +345,9 @@ mod tests {
 
     #[test]
     fn test_encode_packet() {
-        assert_eq!(encode_packet("host:devices-l"), b"000ehost:devices-l");
+        assert_eq!(encode_packet("host:devices-l").unwrap(), b"000ehost:devices-l");
+        let oversized = "a".repeat(70000);
+        assert!(encode_packet(&oversized).is_err());
     }
 
     #[test]
@@ -287,7 +356,6 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
 
         let handle = thread::spawn(move || {
-            // 1. Handle host:devices-l
             let (mut s1, _) = listener.accept().unwrap();
             let mut req = [0u8; 18];
             s1.read_exact(&mut req).unwrap();
@@ -297,7 +365,6 @@ mod tests {
             s1.write_all(format!("{:04x}", payload.len()).as_bytes()).unwrap();
             s1.write_all(payload).unwrap();
 
-            // 2. Handle transport + shell
             let (mut s2, _) = listener.accept().unwrap();
             let mut t_req = [0u8; 36];
             s2.read_exact(&mut t_req).unwrap();

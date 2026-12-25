@@ -1,21 +1,18 @@
 """
-Direct ADB TCP Wire Protocol Client (127.0.0.1:5037).
+Direct ADB TCP Wire Protocol Client (127.0.0.1:5037) — Performance-Hardened.
 
-Eliminates periodic `adb.exe` subprocess churn by speaking the official ADB
-smart-socket protocol directly over TCP:
-  - host:devices-l
-  - host:track-devices (persistent push stream, ~0% idle CPU)
-  - host:mdns:services / host:connect:<addr> / host:disconnect:<addr>
-  - host:transport:<serial> + shell:<cmd>
-  - host:transport:<serial> + sync: (STAT / LIST / RECV / SEND, 64 KiB chunks)
-  - host:transport:<serial> + localabstract:<name>
-
-If the compiled Rust extension `airlink_core` (built from `rust/airlink-core`)
-is available, hot-path operations can transparently delegate to it; otherwise
-this pure-Python stdlib implementation runs out-of-the-box with zero extra deps.
+Fixes applied from performance audit:
+  - TCP_NODELAY on every socket to avoid 40-200ms Nagle/Delayed-ACK stalls
+  - 4-hex-digit (65,535 B) packet length bounds check
+  - `select.select` frame-boundary wait in `track_devices` (zero mid-frame desync)
+  - Cancellable `sync_send`/`sync_recv` + single-socket `sync_stat_and_recv`
+  - Preallocated `memoryview` frame buffer + 1 MiB file write buffering
+  - Raw binary `exec_out()` (`exec:<cmd>`) for screenshots without `adb.exe`
+  - Proper `_start_lock` serialization in `_ensure_server()`
 """
 
 import os
+import select
 import socket
 import struct
 import subprocess
@@ -24,7 +21,7 @@ import time
 from typing import Callable, Dict, List, Optional, Tuple
 
 try:
-    import airlink_core as _rust_core  # Optional PyO3 native accelerator
+    import airlink_core as _rust_core
 except ImportError:
     _rust_core = None
 
@@ -34,7 +31,9 @@ if not os.path.exists(ADB_BIN):
     ADB_BIN = "adb"
 
 _CREATION_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-_SYNC_DATA_MAX = 64 * 1024  # 64 KiB ADB sync chunk size
+_SYNC_DATA_MAX = 64 * 1024
+_FILE_IO_BUFFER = 1024 * 1024
+_MAX_FAIL_MSG_BYTES = 64 * 1024
 
 
 class AdbProtocolError(RuntimeError):
@@ -42,17 +41,23 @@ class AdbProtocolError(RuntimeError):
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
-        if not chunk:
+    if n == 0:
+        return b""
+    buf = bytearray(n)
+    mv = memoryview(buf)
+    got = 0
+    while got < n:
+        r = sock.recv_into(mv[got:], n - got)
+        if r == 0:
             raise ConnectionError("ADB socket closed unexpectedly")
-        buf.extend(chunk)
+        got += r
     return bytes(buf)
 
 
 def _send_packet(sock: socket.socket, payload: str) -> None:
     raw = payload.encode("utf-8")
+    if len(raw) > 0xFFFF:
+        raise ValueError(f"ADB packet payload exceeds 65535 bytes ({len(raw)})")
     header = f"{len(raw):04x}".encode("ascii")
     sock.sendall(header + raw)
 
@@ -63,7 +68,7 @@ def _read_status(sock: socket.socket) -> None:
         return
     if status == b"FAIL":
         length = int(_recv_exact(sock, 4).decode("ascii"), 16)
-        msg = _recv_exact(sock, length).decode("utf-8", errors="replace") if length > 0 else "unknown error"
+        msg = _recv_exact(sock, min(length, _MAX_FAIL_MSG_BYTES)).decode("utf-8", errors="replace") if length > 0 else "unknown error"
         raise AdbProtocolError(msg)
     raise AdbProtocolError(f"Unexpected ADB status header: {status!r}")
 
@@ -91,24 +96,25 @@ class AdbClient:
         return "rust-pyo3" if _rust_core is not None else "python-tcp"
 
     def _ensure_server(self) -> None:
-        now = time.monotonic()
         with self._start_lock:
+            now = time.monotonic()
             if now - self._last_start_attempt < 3.0:
                 return
             self._last_start_attempt = now
-        try:
-            subprocess.run(
-                [ADB_BIN, "start-server"],
-                capture_output=True,
-                timeout=8,
-                creationflags=_CREATION_FLAGS,
-            )
-        except Exception:
-            pass
+            try:
+                subprocess.run(
+                    [ADB_BIN, "start-server"],
+                    capture_output=True,
+                    timeout=8,
+                    creationflags=_CREATION_FLAGS,
+                )
+            except Exception:
+                pass
 
     def _connect(self, timeout: float = 5.0) -> socket.socket:
         for attempt in range(2):
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.settimeout(timeout)
             try:
                 sock.connect((self.host, self.port))
@@ -123,7 +129,6 @@ class AdbClient:
         raise ConnectionRefusedError(f"Cannot connect to ADB server at {self.host}:{self.port}")
 
     def host_command(self, cmd: str, timeout: float = 5.0) -> str:
-        """Send a `host:*` command and return its length-prefixed UTF-8 payload."""
         sock = self._connect(timeout=timeout)
         try:
             _send_packet(sock, cmd)
@@ -134,10 +139,7 @@ class AdbClient:
 
     def devices_raw(self, long_format: bool = True, timeout: float = 4.0) -> str:
         if _rust_core is not None and hasattr(_rust_core, "devices_raw"):
-            try:
-                return _rust_core.devices_raw(self.host, self.port, long_format)
-            except Exception:
-                pass
+            return _rust_core.devices_raw(self.host, self.port, long_format, int(timeout * 1000))
         return self.host_command("host:devices-l" if long_format else "host:devices", timeout=timeout)
 
     def track_devices(
@@ -147,8 +149,8 @@ class AdbClient:
         reconnect_delay: float = 1.5,
     ) -> None:
         """
-        Persistent `host:track-devices` push loop.
-        Blocks until `stop_event` is set, invoking `on_update(raw_text)` on every state change.
+        Persistent `host:track-devices` push loop using `select.select` at frame
+        boundaries so timeouts never occur mid-frame or cause protocol desync.
         """
         while not stop_event.is_set():
             sock: Optional[socket.socket] = None
@@ -156,12 +158,12 @@ class AdbClient:
                 sock = self._connect(timeout=4.0)
                 _send_packet(sock, "host:track-devices")
                 _read_status(sock)
-                sock.settimeout(1.0)
+                sock.settimeout(5.0)
                 while not stop_event.is_set():
-                    try:
-                        payload = _read_length_prefixed(sock)
-                    except socket.timeout:
+                    ready, _, _ = select.select([sock], [], [], 1.0)
+                    if not ready:
                         continue
+                    payload = _read_length_prefixed(sock)
                     on_update(payload)
             except Exception:
                 if not stop_event.is_set():
@@ -176,7 +178,7 @@ class AdbClient:
     def mdns_services_raw(self, timeout: float = 3.0) -> str:
         return self.host_command("host:mdns:services", timeout=timeout)
 
-    def connect(self, addr: str, timeout: float = 6.0) -> str:
+    def connect(self, addr: str, timeout: float = 4.0) -> str:
         return self.host_command(f"host:connect:{addr}", timeout=timeout)
 
     def disconnect(self, addr: str, timeout: float = 4.0) -> str:
@@ -194,7 +196,6 @@ class AdbClient:
             raise
 
     def open_service(self, serial: str, service: str, timeout: float = 5.0) -> socket.socket:
-        """Open an arbitrary device-side service (e.g. `localabstract:airlink_daemon`, `tcpip:5555`)."""
         sock = self._open_transport(serial, timeout=timeout)
         try:
             _send_packet(sock, service)
@@ -206,6 +207,20 @@ class AdbClient:
 
     def open_localabstract(self, serial: str, socket_name: str, timeout: float = 5.0) -> socket.socket:
         return self.open_service(serial, f"localabstract:{socket_name}", timeout=timeout)
+
+    def exec_out(self, serial: str, cmd: str, timeout: float = 10.0) -> bytes:
+        """Raw binary stdout via `exec:<cmd>` (equivalent to `adb exec-out`, no CRLF mangling)."""
+        sock = self.open_service(serial, f"exec:{cmd}", timeout=timeout)
+        try:
+            chunks: List[bytes] = []
+            while True:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                chunks.append(data)
+            return b"".join(chunks)
+        finally:
+            sock.close()
 
     def shell_bytes(
         self,
@@ -226,7 +241,7 @@ class AdbClient:
                     pass
             chunks: List[bytes] = []
             while True:
-                data = sock.recv(32768)
+                data = sock.recv(65536)
                 if not data:
                     break
                 chunks.append(data)
@@ -242,18 +257,15 @@ class AdbClient:
         stdin_text: Optional[str] = None,
     ) -> str:
         if _rust_core is not None and stdin_text is None and hasattr(_rust_core, "shell"):
-            try:
-                return _rust_core.shell(self.host, self.port, serial, cmd, int(timeout * 1000))
-            except Exception:
-                pass
+            return _rust_core.shell(self.host, self.port, serial, cmd, int(timeout * 1000))
         raw = self.shell_bytes(
             serial,
             cmd,
             timeout=timeout,
             stdin_data=stdin_text.encode("utf-8") if stdin_text is not None else None,
         )
-        # Legacy `shell:` replaces LF with CRLF on older devices; normalize cleanly.
-        return raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
+        text = raw.decode("utf-8", errors="replace")
+        return text.replace("\r\n", "\n") if "\r\n" in text else text
 
     def tcpip(self, serial: str, port: int = 5555, timeout: float = 6.0) -> str:
         sock = self.open_service(serial, f"tcpip:{port}", timeout=timeout)
@@ -272,25 +284,34 @@ class AdbClient:
     # Binary ADB `sync:` protocol (STAT / LIST / RECV / SEND)
     # ------------------------------------------------------------------
     def sync_stat(self, serial: str, remote_path: str, timeout: float = 5.0) -> Optional[Dict[str, int]]:
-        """Return `{mode, size, mtime}` for `remote_path`, or None if it does not exist."""
         sock = self.open_service(serial, "sync:", timeout=timeout)
         try:
-            path_bytes = remote_path.encode("utf-8")
-            sock.sendall(b"STAT" + struct.pack("<I", len(path_bytes)) + path_bytes)
-            resp = _recv_exact(sock, 16)
-            tag, mode, size, mtime = struct.unpack("<4sIII", resp)
-            if tag != b"STAT" or (mode == 0 and size == 0 and mtime == 0):
-                return None
-            return {"mode": mode, "size": size, "mtime": mtime}
+            return self._sync_stat_on_sock(sock, remote_path)
         finally:
-            try:
-                sock.sendall(b"QUIT" + struct.pack("<I", 0))
-            except Exception:
-                pass
+            self._close_sync_sock(sock)
+
+    @staticmethod
+    def _sync_stat_on_sock(sock: socket.socket, remote_path: str) -> Optional[Dict[str, int]]:
+        path_bytes = remote_path.encode("utf-8")
+        sock.sendall(b"STAT" + struct.pack("<I", len(path_bytes)) + path_bytes)
+        resp = _recv_exact(sock, 16)
+        tag, mode, size, mtime = struct.unpack("<4sIII", resp)
+        if tag != b"STAT" or (mode == 0 and size == 0 and mtime == 0):
+            return None
+        return {"mode": mode, "size": size, "mtime": mtime}
+
+    @staticmethod
+    def _close_sync_sock(sock: socket.socket) -> None:
+        try:
+            sock.sendall(b"QUIT" + struct.pack("<I", 0))
+        except Exception:
+            pass
+        try:
             sock.close()
+        except Exception:
+            pass
 
     def sync_list(self, serial: str, remote_dir: str, timeout: float = 8.0) -> List[Dict]:
-        """List directory entries over binary `sync: LIST` (no shell escaping issues)."""
         sock = self.open_service(serial, "sync:", timeout=timeout)
         entries: List[Dict] = []
         try:
@@ -316,46 +337,55 @@ class AdbClient:
                 })
             return entries
         finally:
-            try:
-                sock.sendall(b"QUIT" + struct.pack("<I", 0))
-            except Exception:
-                pass
-            sock.close()
+            self._close_sync_sock(sock)
 
-    def sync_recv(
+    def sync_stat_and_recv(
         self,
         serial: str,
         remote_path: str,
         local_path: str,
-        timeout: float = 30.0,
-        progress_cb: Optional[Callable[[int], None]] = None,
-    ) -> int:
-        """Stream a remote file to `local_path` over `sync: RECV` (64 KiB chunks). Returns bytes written."""
+        timeout: float = 10.0,
+        progress_cb: Optional[Callable[[int, int], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+        on_socket: Optional[Callable[[Optional[socket.socket]], None]] = None,
+    ) -> Tuple[int, int]:
+        """Single-socket `STAT` + `RECV` with cancellation support. Returns `(written, total_size)`."""
         os.makedirs(os.path.dirname(os.path.abspath(local_path)), exist_ok=True)
         tmp_path = local_path + ".part"
         sock = self.open_service(serial, "sync:", timeout=timeout)
-        total = 0
+        if on_socket:
+            on_socket(sock)
+        total_written = 0
+        expected_size = 0
         try:
+            stat = self._sync_stat_on_sock(sock, remote_path)
+            if stat and stat.get("size"):
+                expected_size = stat["size"]
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("cancelled")
+
             path_bytes = remote_path.encode("utf-8")
             sock.sendall(b"RECV" + struct.pack("<I", len(path_bytes)) + path_bytes)
-            with open(tmp_path, "wb") as f:
+            with open(tmp_path, "wb", buffering=_FILE_IO_BUFFER) as f:
                 while True:
+                    if cancel_event and cancel_event.is_set():
+                        raise InterruptedError("cancelled")
                     tag, size = struct.unpack("<4sI", _recv_exact(sock, 8))
                     if tag == b"DATA":
                         data = _recv_exact(sock, size)
                         f.write(data)
-                        total += size
+                        total_written += size
                         if progress_cb:
-                            progress_cb(total)
+                            progress_cb(total_written, expected_size)
                     elif tag == b"DONE":
                         break
                     elif tag == b"FAIL":
-                        msg = _recv_exact(sock, size).decode("utf-8", errors="replace")
+                        msg = _recv_exact(sock, min(size, _MAX_FAIL_MSG_BYTES)).decode("utf-8", errors="replace")
                         raise AdbProtocolError(f"sync RECV failed: {msg}")
                     else:
                         raise AdbProtocolError(f"Unexpected sync RECV tag: {tag!r}")
             os.replace(tmp_path, local_path)
-            return total
+            return total_written, max(expected_size, total_written)
         except Exception:
             if os.path.exists(tmp_path):
                 try:
@@ -364,11 +394,30 @@ class AdbClient:
                     pass
             raise
         finally:
-            try:
-                sock.sendall(b"QUIT" + struct.pack("<I", 0))
-            except Exception:
-                pass
-            sock.close()
+            if on_socket:
+                on_socket(None)
+            self._close_sync_sock(sock)
+
+    def sync_recv(
+        self,
+        serial: str,
+        remote_path: str,
+        local_path: str,
+        timeout: float = 15.0,
+        progress_cb: Optional[Callable[[int], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+        on_socket: Optional[Callable[[Optional[socket.socket]], None]] = None,
+    ) -> int:
+        written, _ = self.sync_stat_and_recv(
+            serial,
+            remote_path,
+            local_path,
+            timeout=timeout,
+            progress_cb=(lambda done, _tot: progress_cb(done)) if progress_cb else None,
+            cancel_event=cancel_event,
+            on_socket=on_socket,
+        )
+        return written
 
     def sync_send(
         self,
@@ -376,27 +425,38 @@ class AdbClient:
         local_path: str,
         remote_path: str,
         mode: int = 0o644,
-        timeout: float = 60.0,
+        timeout: float = 15.0,
         progress_cb: Optional[Callable[[int, int], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+        on_socket: Optional[Callable[[Optional[socket.socket]], None]] = None,
     ) -> int:
-        """Stream a local file to `remote_path` over `sync: SEND` (64 KiB chunks). Returns bytes sent."""
         if not os.path.isfile(local_path):
             raise FileNotFoundError(local_path)
         file_size = os.path.getsize(local_path)
         mtime = int(os.path.getmtime(local_path))
 
         sock = self.open_service(serial, "sync:", timeout=timeout)
+        if on_socket:
+            on_socket(sock)
         sent = 0
         try:
             spec = f"{remote_path},{mode}".encode("utf-8")
             sock.sendall(b"SEND" + struct.pack("<I", len(spec)) + spec)
-            with open(local_path, "rb") as f:
+
+            # Preallocated frame buffer to eliminate per-chunk copies
+            frame = bytearray(8 + _SYNC_DATA_MAX)
+            frame[0:4] = b"DATA"
+            mv = memoryview(frame)
+            with open(local_path, "rb", buffering=_FILE_IO_BUFFER) as f:
                 while True:
-                    chunk = f.read(_SYNC_DATA_MAX)
-                    if not chunk:
+                    if cancel_event and cancel_event.is_set():
+                        raise InterruptedError("cancelled")
+                    n = f.readinto(mv[8:])
+                    if not n:
                         break
-                    sock.sendall(b"DATA" + struct.pack("<I", len(chunk)) + chunk)
-                    sent += len(chunk)
+                    struct.pack_into("<I", frame, 4, n)
+                    sock.sendall(mv[:8 + n])
+                    sent += n
                     if progress_cb:
                         progress_cb(sent, file_size)
             sock.sendall(b"DONE" + struct.pack("<I", mtime))
@@ -404,16 +464,13 @@ class AdbClient:
             if tag == b"OKAY":
                 return sent
             if tag == b"FAIL":
-                msg = _recv_exact(sock, msg_len).decode("utf-8", errors="replace")
+                msg = _recv_exact(sock, min(msg_len, _MAX_FAIL_MSG_BYTES)).decode("utf-8", errors="replace")
                 raise AdbProtocolError(f"sync SEND failed: {msg}")
             raise AdbProtocolError(f"Unexpected sync SEND response: {tag!r}")
         finally:
-            try:
-                sock.sendall(b"QUIT" + struct.pack("<I", 0))
-            except Exception:
-                pass
-            sock.close()
+            if on_socket:
+                on_socket(None)
+            self._close_sync_sock(sock)
 
 
-# Shared default client instance
 default_adb = AdbClient()

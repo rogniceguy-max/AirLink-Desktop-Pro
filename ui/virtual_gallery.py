@@ -1,16 +1,19 @@
 """
-Virtualized Photo Gallery (Phase 2).
+Virtualized Photo Gallery — Performance-Hardened.
 
-Replaces per-photo QWidget CardWidget grids with:
-  - `PhotoGalleryModel(QAbstractListModel)` + bounded LRU QPixmap cache
-  - `PhotoTileDelegate(QStyledItemDelegate)` using pure QPainter rendering
-  - `VirtualPhotoListView(QListView)` in IconMode with Space Quick Look & Explorer drag-out
-  - Background `PhotoThumbBatchWorker` powered by `MediaHub` (daemon thumbnails or direct ADB TCP)
+Fixes applied from audit:
+  - Zero main-thread disk I/O or QPixmap scaling inside `paint()`/`data()`:
+    thumbnails are decoded, center-cropped, and HiDPI-scaled to `QImage` inside
+    `PhotoThumbBatchWorker` on the background thread.
+  - Batch page fetch via `MediaHub.get_photo_items_page` (1 daemon RPC per page).
+  - Epoch/generation guard + `deleteLater()` prevents stale worker writes on rapid refresh.
+  - Byte-budgeted HiDPI LRU cache (32 MB cap) with proper `devicePixelRatio`.
+  - Non-blocking Explorer drag-out: uses cached original immediately or queues async download.
 """
 
 from collections import OrderedDict
 import os
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from PyQt6.QtCore import (
     QAbstractListModel,
@@ -30,6 +33,8 @@ from PyQt6.QtGui import (
     QDrag,
     QFont,
     QFontMetrics,
+    QImage,
+    QImageReader,
     QPainter,
     QPainterPath,
     QPen,
@@ -47,60 +52,98 @@ from PyQt6.QtWidgets import (
 from qfluentwidgets import (
     CaptionLabel,
     FluentIcon as FIF,
+    InfoBar,
+    InfoBarPosition,
     PushButton,
-    SubtitleLabel,
     TitleLabel,
 )
 
-from core.media_hub import MediaHub, THUMB_DIR
+from core.media_hub import MediaHub
 
 SUBTITLE_COLOR = "rgba(255, 255, 255, 0.58)"
 TILE_W = 128
 TILE_H = 148
 THUMB_SIZE = 112
+_PIXMAP_CACHE_MAX_BYTES = 32 * 1024 * 1024  # 32 MB HiDPI budget
+
+
+def _decode_square_qimage(path: str, pixel_size: int) -> Optional[QImage]:
+    """Decode & center-crop a thumbnail to `QImage` off the GUI thread."""
+    if not path or not os.path.exists(path) or os.path.getsize(path) <= 100:
+        return None
+    reader = QImageReader(path)
+    reader.setAutoTransform(True)
+    img = reader.read()
+    if img.isNull():
+        return None
+    scaled = img.scaled(
+        pixel_size,
+        pixel_size,
+        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+    x = max(0, (scaled.width() - pixel_size) // 2)
+    y = max(0, (scaled.height() - pixel_size) // 2)
+    return scaled.copy(x, y, pixel_size, pixel_size)
 
 
 class PhotoThumbBatchWorker(QThread):
-    """Background worker that populates thumbnails via MediaHub (daemon or direct ADB TCP)."""
+    """Fetches a page of thumbnails in batch and decodes HiDPI QImages off the GUI thread."""
 
-    thumb_ready = Signal(int, str)  # row_index, local_thumb_path
-    batch_finished = Signal()
+    thumb_ready = Signal(int, int, str, object)  # epoch, row_index, thumb_path, QImage
+    batch_finished = Signal(int)                 # epoch
 
-    def __init__(self, device_id: str, photo_names: List[str], start_idx: int, page_size: int = 36, parent=None):
+    def __init__(
+        self,
+        epoch: int,
+        device_id: str,
+        photo_names: List[str],
+        start_idx: int,
+        page_size: int = 36,
+        dpr: float = 1.0,
+        parent=None,
+    ):
         super().__init__(parent)
+        self.epoch = epoch
         self.device_id = device_id
         self.photo_names = photo_names
         self.start_idx = start_idx
         self.page_size = page_size
+        self.pixel_size = max(THUMB_SIZE, int(round(THUMB_SIZE * max(1.0, dpr))))
         self._stopped = False
 
     def stop(self):
         self._stopped = True
 
     def run(self):
-        end_idx = min(len(self.photo_names), self.start_idx + self.page_size)
-        for idx in range(self.start_idx, end_idx):
+        items = MediaHub.get_photo_items_page(
+            self.device_id, self.photo_names, self.start_idx, self.page_size
+        )
+        for rel_idx, item in enumerate(items):
             if self._stopped:
                 break
-            name = self.photo_names[idx]
-            items = MediaHub.get_photo_items_page(self.device_id, [name], 0, 1)
-            if not self._stopped and items:
-                self.thumb_ready.emit(idx, items[0]["thumb_local"])
+            row_idx = self.start_idx + rel_idx
+            thumb_path = item["thumb_local"]
+            qimg = _decode_square_qimage(thumb_path, self.pixel_size)
+            if not self._stopped and qimg is not None:
+                self.thumb_ready.emit(self.epoch, row_idx, thumb_path, qimg)
         if not self._stopped:
-            self.batch_finished.emit()
+            self.batch_finished.emit(self.epoch)
 
 
 class PhotoGalleryModel(QAbstractListModel):
-    """Lightweight model with bounded LRU QPixmap cache for smooth 5000+ photo scrolling."""
+    """Pure memory-backed model (zero disk I/O or scaling in `data()`/`paint()`)."""
 
     ITEM_ROLE = Qt.ItemDataRole.UserRole + 1
     PIXMAP_ROLE = Qt.ItemDataRole.UserRole + 2
 
-    def __init__(self, max_pixmap_cache: int = 240, parent=None):
+    def __init__(self, max_bytes: int = _PIXMAP_CACHE_MAX_BYTES, parent=None):
         super().__init__(parent)
         self._items: List[Dict] = []
-        self._pix_cache: "OrderedDict[str, QPixmap]" = OrderedDict()
-        self._max_cache = max_pixmap_cache
+        # path -> (QPixmap, byte_size)
+        self._pix_cache: "OrderedDict[str, Tuple[QPixmap, int]]" = OrderedDict()
+        self._cache_bytes = 0
+        self._max_bytes = max_bytes
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self._items)
@@ -114,51 +157,43 @@ class PhotoGalleryModel(QAbstractListModel):
         if role == self.ITEM_ROLE:
             return item
         if role == self.PIXMAP_ROLE:
-            return self._get_pixmap(item["thumb_local"])
-        return None
-
-    def _get_pixmap(self, path: str) -> Optional[QPixmap]:
-        if not path:
+            path = item.get("thumb_local", "")
+            entry = self._pix_cache.get(path)
+            if entry is not None:
+                self._pix_cache.move_to_end(path)
+                return entry[0]
             return None
-        if path in self._pix_cache:
-            self._pix_cache.move_to_end(path)
-            return self._pix_cache[path]
-        if os.path.exists(path) and os.path.getsize(path) > 100:
-            pix = QPixmap(path)
-            if not pix.isNull():
-                scaled = pix.scaled(
-                    THUMB_SIZE,
-                    THUMB_SIZE,
-                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-                # Center-crop to square
-                x = max(0, (scaled.width() - THUMB_SIZE) // 2)
-                y = max(0, (scaled.height() - THUMB_SIZE) // 2)
-                cropped = scaled.copy(x, y, THUMB_SIZE, THUMB_SIZE)
-                self._pix_cache[path] = cropped
-                while len(self._pix_cache) > self._max_cache:
-                    self._pix_cache.popitem(last=False)
-                return cropped
         return None
 
     def reset_items(self, items: List[Dict]):
         self.beginResetModel()
         self._items = items
         self._pix_cache.clear()
+        self._cache_bytes = 0
         self.endResetModel()
 
-    def notify_thumb_updated(self, row: int, thumb_path: str):
-        if 0 <= row < len(self._items):
-            self._items[row]["thumb_local"] = thumb_path
-            self._pix_cache.pop(thumb_path, None)
-            idx = self.index(row, 0)
-            self.dataChanged.emit(idx, idx, [self.PIXMAP_ROLE])
+    def set_decoded_thumb(self, row: int, thumb_path: str, qimg: QImage, dpr: float = 1.0):
+        if not (0 <= row < len(self._items)) or qimg.isNull():
+            return
+        pix = QPixmap.fromImage(qimg)
+        if pix.isNull():
+            return
+        if dpr > 1.0:
+            pix.setDevicePixelRatio(dpr)
 
-    def item_at(self, row: int) -> Optional[Dict]:
-        if 0 <= row < len(self._items):
-            return self._items[row]
-        return None
+        byte_sz = pix.width() * pix.height() * 4
+        if thumb_path in self._pix_cache:
+            _, old_sz = self._pix_cache.pop(thumb_path)
+            self._cache_bytes -= old_sz
+        self._pix_cache[thumb_path] = (pix, byte_sz)
+        self._cache_bytes += byte_sz
+        while self._cache_bytes > self._max_bytes and len(self._pix_cache) > 16:
+            _, (_, evicted_sz) = self._pix_cache.popitem(last=False)
+            self._cache_bytes -= evicted_sz
+
+        self._items[row]["thumb_local"] = thumb_path
+        idx = self.index(row, 0)
+        self.dataChanged.emit(idx, idx, [self.PIXMAP_ROLE])
 
 
 class PhotoTileDelegate(QStyledItemDelegate):
@@ -175,7 +210,6 @@ class PhotoTileDelegate(QStyledItemDelegate):
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
 
-        # Subtle Fluent surface
         bg_path = QPainterPath()
         bg_path.addRoundedRect(QRectF(rect), 10, 10)
         if selected:
@@ -189,7 +223,6 @@ class PhotoTileDelegate(QStyledItemDelegate):
         else:
             painter.fillPath(bg_path, QColor(255, 255, 255, 8))
 
-        # Thumbnail box
         thumb_x = rect.left() + (rect.width() - THUMB_SIZE) // 2
         thumb_y = rect.top() + 5
         thumb_rect = QRectF(thumb_x, thumb_y, THUMB_SIZE, THUMB_SIZE)
@@ -211,7 +244,6 @@ class PhotoTileDelegate(QStyledItemDelegate):
             painter.drawText(thumb_rect, Qt.AlignmentFlag.AlignCenter, "加载中")
         painter.restore()
 
-        # Filename caption
         name = index.data(Qt.ItemDataRole.DisplayRole) or ""
         text_rect = QRect(rect.left() + 6, int(thumb_rect.bottom()) + 4, rect.width() - 12, 18)
         font = QFont()
@@ -226,7 +258,7 @@ class PhotoTileDelegate(QStyledItemDelegate):
 
 
 class VirtualPhotoListView(QListView):
-    """Virtualized IconMode QListView with Space Quick Look and native Explorer drag-out."""
+    """Virtualized IconMode QListView with Space Quick Look and non-blocking Explorer drag-out."""
 
     photo_activated = Signal(dict)
 
@@ -285,9 +317,19 @@ class VirtualPhotoListView(QListView):
         if not item or not device_id:
             return
 
-        # Pre-cache original file to PREVIEW_DIR for smooth drag-out to Windows Explorer
-        local_path = MediaHub.pull_photo_for_preview(device_id, item["remote_paths"], item["name"])
-        if not local_path or not os.path.exists(local_path):
+        # Non-blocking cache check only; never freeze UI thread pulling multi-MB photo inside mouseMoveEvent
+        local_path = MediaHub.get_cached_preview_path(device_id, item["remote_paths"], item["name"])
+        if not local_path:
+            if hasattr(self.main_win, "transfer_mgr") and self.main_win.transfer_mgr and item["remote_paths"]:
+                desktop_dir = MediaHub.get_desktop_dir()
+                self.main_win.transfer_mgr.enqueue_download(device_id, item["remote_paths"][0], desktop_dir)
+                InfoBar.info(
+                    "正在后台导出",
+                    f"{item['name']} 尚未缓存，已加入传输队列导出至桌面",
+                    parent=self.main_win,
+                    position=InfoBarPosition.TOP_RIGHT,
+                    duration=2800,
+                )
             return
 
         drag = QDrag(self)
@@ -301,11 +343,7 @@ class VirtualPhotoListView(QListView):
 
 
 class VirtualPhotoGalleryInterface(QWidget):
-    """
-    手机相册板块（Phase 2 虚拟化升级版）：
-    - 纯 QListView + QAbstractListModel + QStyledItemDelegate 渲染，数千张照片丝滑滚动。
-    - 支持双击或按空格键（Space）快速预览高清大图、直接拖出到 Windows 资源管理器。
-    """
+    """手机相册板块（虚拟化 + 后台 HiDPI 解码 + 世代防串行刷新）"""
 
     def __init__(self, main_win, parent=None):
         super().__init__(parent)
@@ -316,6 +354,7 @@ class VirtualPhotoGalleryInterface(QWidget):
         self.loaded_up_to = 0
         self.page_size = 36
         self.is_loading = False
+        self._epoch = 0
         self.loader_thread: Optional[PhotoThumbBatchWorker] = None
 
         root = QVBoxLayout(self)
@@ -353,10 +392,21 @@ class VirtualPhotoGalleryInterface(QWidget):
         self.lbl_status.setStyleSheet(f"font-size: 12px; color: {SUBTITLE_COLOR}; padding: 4px 0;")
         root.addWidget(self.lbl_status)
 
+    def _detach_loader(self):
+        old = self.loader_thread
+        if old is not None:
+            old.stop()
+            try:
+                old.thumb_ready.disconnect()
+                old.batch_finished.disconnect()
+            except Exception:
+                pass
+            old.finished.connect(old.deleteLater)
+            self.loader_thread = None
+
     def reset_and_index(self, photo_names: List[str]):
-        if self.loader_thread and self.loader_thread.isRunning():
-            self.loader_thread.stop()
-            self.loader_thread.wait(500)
+        self._epoch += 1
+        self._detach_loader()
 
         self.all_photo_names = photo_names
         self.loaded_up_to = 0
@@ -372,7 +422,7 @@ class VirtualPhotoGalleryInterface(QWidget):
             {
                 "name": name,
                 "remote_paths": MediaHub.resolve_remote_paths(device_id, name),
-                "thumb_local": os.path.join(THUMB_DIR, f"thumb_{name}"),
+                "thumb_local": MediaHub.get_thumb_cache_path(device_id, name),
             }
             for name in photo_names
         ]
@@ -397,19 +447,33 @@ class VirtualPhotoGalleryInterface(QWidget):
             f"已加载 {self.loaded_up_to} / {len(self.all_photo_names)} 张照片 • 向下滚动自动加载更多"
         )
 
-        self.loader_thread = PhotoThumbBatchWorker(
+        dpr = float(self.devicePixelRatioF()) if hasattr(self, "devicePixelRatioF") else 1.0
+        worker = PhotoThumbBatchWorker(
+            epoch=self._epoch,
             device_id=device_id,
             photo_names=self.all_photo_names,
             start_idx=start_idx,
             page_size=self.page_size,
+            dpr=dpr,
             parent=self,
         )
-        self.loader_thread.thumb_ready.connect(self.model.notify_thumb_updated)
-        self.loader_thread.batch_finished.connect(self._on_batch_finished)
-        self.loader_thread.start()
+        worker.thumb_ready.connect(self._on_thumb_ready)
+        worker.batch_finished.connect(self._on_batch_finished)
+        worker.finished.connect(worker.deleteLater)
+        self.loader_thread = worker
+        worker.start()
 
-    def _on_batch_finished(self):
+    def _on_thumb_ready(self, epoch: int, row: int, thumb_path: str, qimg: QImage):
+        if epoch != self._epoch:
+            return
+        dpr = float(self.devicePixelRatioF()) if hasattr(self, "devicePixelRatioF") else 1.0
+        self.model.set_decoded_thumb(row, thumb_path, qimg, dpr=dpr)
+
+    def _on_batch_finished(self, epoch: int):
+        if epoch != self._epoch:
+            return
         self.is_loading = False
+        self.loader_thread = None
         if self.loaded_up_to >= len(self.all_photo_names):
             self.lbl_status.setText(f"已加载全部 {len(self.all_photo_names)} 张照片与截屏")
         else:
@@ -423,6 +487,8 @@ class VirtualPhotoGalleryInterface(QWidget):
             self.load_next_page()
 
     def stop_loader(self):
-        if self.loader_thread and self.loader_thread.isRunning():
-            self.loader_thread.stop()
-            self.loader_thread.wait(500)
+        self._epoch += 1
+        old = self.loader_thread
+        self._detach_loader()
+        if old is not None and old.isRunning():
+            old.wait(800)
