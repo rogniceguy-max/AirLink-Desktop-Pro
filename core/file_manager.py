@@ -1,75 +1,68 @@
 import os
 import re
 import shlex
-import subprocess
-from typing import List, Dict, Tuple, Optional
+import time
+from typing import Dict, List, Tuple
 
-PROJECT_DIR = os.path.dirname(os.path.dirname(__file__))
-ADB_BIN = os.path.join(PROJECT_DIR, "bin", "adb.exe")
-if not os.path.exists(ADB_BIN):
-    ADB_BIN = "adb"
+from core.adb_protocol import default_adb
+
 
 class FileManager:
-    """ Android 内部存储文件系统管理引擎：目录浏览、文件上传下载、删除与属性解析 """
+    """
+    Android 内部存储文件系统管理引擎（Phase 1 升级版）：
+    - 目录浏览优先走二进制 `sync: LIST`（彻底免疫空格/特殊字符解析问题），失败时回退 `ls -la`。
+    - 上传/下载走直连 ADB TCP `sync: SEND` / `sync: RECV`（64 KiB 分块流式传输，零子进程开销）。
+    - 上传完成后自动广播 `MEDIA_SCANNER_SCAN_FILE`，手机相册立即可见。
+    """
 
     @classmethod
     def list_dir(cls, device_id: str, remote_path: str = "/sdcard") -> Tuple[bool, List[Dict], str]:
-        """ 列出手机指定目录下的所有文件与子文件夹 """
         if not remote_path.endswith("/"):
             remote_path += "/"
 
-        target_flag = ["-s", device_id] if device_id else []
-        cmd = [ADB_BIN] + target_flag + ["shell", f"ls -la {shlex.quote(remote_path)}"]
-
+        # 1. 优先使用二进制 ADB `sync: LIST`
         try:
-            res = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=6,
-                creationflags=subprocess.CREATE_NO_WINDOW
-            )
-            if res.returncode != 0:
-                return False, [], res.stderr or "读取目录失败"
+            raw_entries = default_adb.sync_list(device_id, remote_path, timeout=8.0)
+            entries: List[Dict] = []
+            for item in raw_entries:
+                mtime = item.get("mtime", 0)
+                date_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime)) if mtime else ""
+                entries.append({
+                    "name": item["name"],
+                    "is_dir": item["is_dir"],
+                    "size": item["size"],
+                    "date": date_str,
+                    "full_path": remote_path + item["name"],
+                })
+            entries.sort(key=lambda x: (not x["is_dir"], x["name"].lower()))
+            return True, entries, ""
+        except Exception:
+            pass
 
+        # 2. 兼容回退：`ls -la`（安全转义路径）
+        try:
+            stdout = default_adb.shell(device_id, f"ls -la {shlex.quote(remote_path)}", timeout=6.0)
             entries = []
-            for line in res.stdout.splitlines():
+            for line in stdout.splitlines():
                 line = line.strip()
                 if not line or line.startswith("total"):
                     continue
 
-                # Parse ls -la output:
-                # drwxrws--- 18 u0_a174 media_rw 8192 2026-08-26 17:15 Download
-                # -rw-rw---- 1 u0_a174 media_rw 422 2026-07-18 09:24 file.txt
                 parts = re.split(r"\s+", line, maxsplit=8)
                 if len(parts) < 8:
                     continue
 
                 perms = parts[0]
-                is_dir = perms.startswith("d")
-                
-                # Check for symlink
-                if perms.startswith("l") and "->" in line:
-                    is_dir = True
-
-                # Size
-                size_str = parts[4]
+                is_dir = perms.startswith("d") or (perms.startswith("l") and "->" in line)
                 try:
-                    size_bytes = int(size_str)
+                    size_bytes = int(parts[4])
                 except ValueError:
                     size_bytes = 0
 
-                # Date & time
                 date_str = f"{parts[5]} {parts[6]}"
-
-                # Name
                 name = parts[-1].strip()
-                if name in [".", ".."]:
+                if name in (".", ".."):
                     continue
-
-                # Clean symlink name if any
                 if " -> " in name:
                     name = name.split(" -> ")[0].strip()
 
@@ -78,10 +71,9 @@ class FileManager:
                     "is_dir": is_dir,
                     "size": size_bytes,
                     "date": date_str,
-                    "full_path": remote_path + name
+                    "full_path": remote_path + name,
                 })
 
-            # Sort: Directories first, then files alphabetically
             entries.sort(key=lambda x: (not x["is_dir"], x["name"].lower()))
             return True, entries, ""
         except Exception as e:
@@ -89,30 +81,29 @@ class FileManager:
 
     @classmethod
     def push_file(cls, device_id: str, local_path: str, remote_dir: str) -> Tuple[bool, str]:
-        """ 将电脑本地文件上传至手机指定目录 """
+        """ 将电脑本地文件上传至手机指定目录，并触发媒体库刷新广播 """
         if not os.path.exists(local_path):
             return False, "本地文件不存在"
 
         if not remote_dir.endswith("/"):
             remote_dir += "/"
 
-        target_flag = ["-s", device_id] if device_id else []
-        cmd = [ADB_BIN] + target_flag + ["push", local_path, remote_dir]
+        filename = os.path.basename(local_path)
+        remote_path = remote_dir + filename
 
         try:
-            res = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=30,
-                creationflags=subprocess.CREATE_NO_WINDOW
-            )
-            if res.returncode == 0:
-                filename = os.path.basename(local_path)
-                return True, f"已上传: {filename}"
-            return False, res.stderr or "上传失败"
+            default_adb.sync_send(device_id, local_path, remote_path, timeout=60.0)
+            # 通知 Android MediaStore 扫描新文件，确保相册立即可见
+            try:
+                uri = shlex.quote(f"file://{remote_path}")
+                default_adb.shell(
+                    device_id,
+                    f"am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d {uri}",
+                    timeout=3.0,
+                )
+            except Exception:
+                pass
+            return True, f"已上传: {filename}"
         except Exception as e:
             return False, f"传输异常: {str(e)}"
 
@@ -122,23 +113,11 @@ class FileManager:
         if not os.path.exists(local_dest_dir):
             os.makedirs(local_dest_dir, exist_ok=True)
 
-        target_flag = ["-s", device_id] if device_id else []
-        cmd = [ADB_BIN] + target_flag + ["pull", remote_path, local_dest_dir]
-
+        filename = os.path.basename(remote_path.rstrip("/"))
+        local_path = os.path.join(local_dest_dir, filename)
         try:
-            res = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=30,
-                creationflags=subprocess.CREATE_NO_WINDOW
-            )
-            if res.returncode == 0:
-                filename = os.path.basename(remote_path)
-                return True, f"已下载至电脑: {filename}"
-            return False, res.stderr or "下载失败"
+            default_adb.sync_recv(device_id, remote_path, local_path, timeout=60.0)
+            return True, f"已下载至电脑: {filename}"
         except Exception as e:
             return False, f"传输异常: {str(e)}"
 
@@ -153,21 +132,8 @@ class FileManager:
         if normalized in cls._PROTECTED_DELETE_PATHS:
             return False, "禁止删除根目录或系统存储挂载点"
 
-        target_flag = ["-s", device_id] if device_id else []
-        cmd = [ADB_BIN] + target_flag + ["shell", f"rm -rf -- {shlex.quote(remote_path)}"]
-
         try:
-            res = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=5,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            )
-            if res.returncode == 0:
-                return True, "已删除"
-            return False, res.stderr or "删除失败"
+            default_adb.shell(device_id, f"rm -rf -- {shlex.quote(remote_path)}", timeout=6.0)
+            return True, "已删除"
         except Exception as e:
             return False, str(e)
