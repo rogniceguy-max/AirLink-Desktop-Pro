@@ -1,13 +1,14 @@
-from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout
-from PyQt6.QtCore import Qt
+from typing import Optional, Tuple
+from PyQt6.QtWidgets import QVBoxLayout, QHBoxLayout
 from qfluentwidgets import (
-    MessageBoxBase, SubtitleLabel, BodyLabel, CaptionLabel,
-    LineEdit, PrimaryPushButton, PushButton, FluentIcon as FIF, InfoBar, InfoBarPosition
+    MessageBoxBase, SubtitleLabel, BodyLabel, CaptionLabel, LineEdit
 )
 from core.adb_worker import AdbEngine
 
+
 class FluentPairDialog(MessageBoxBase):
-    """ Android 11+ 无线配对向导 (Fluent 风格) """
+    """Android 11+ 无线配对向导 (Fluent 风格)"""
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.titleLabel = SubtitleLabel("无线调试配对向导", self)
@@ -50,7 +51,7 @@ class FluentPairDialog(MessageBoxBase):
         self.viewLayout.addLayout(port_row)
 
         # Connection Port
-        self.viewLayout.addWidget(BodyLabel("无线调试主界面服务端口 (选填，用于秒连):", self))
+        self.viewLayout.addWidget(BodyLabel("无线调试主界面服务端口 (选填，留空将自动按局域网发现):", self))
         self.connectPortEdit = LineEdit(self)
         self.connectPortEdit.setPlaceholderText("例如: 41235")
         self.viewLayout.addWidget(self.connectPortEdit)
@@ -60,13 +61,19 @@ class FluentPairDialog(MessageBoxBase):
 
         self.widget.setMinimumWidth(440)
 
-    def validate_and_pair(self) -> tuple[bool, str]:
+    def get_pair_params(self) -> Tuple[bool, Optional[Tuple[str, str, str, Optional[str]]], str]:
+        """仅做输入校验，便于主窗口在后台线程异步执行无线配对，杜绝主线程阻塞"""
         ip = self.ipEdit.text().strip()
         pair_port = self.pairPortEdit.text().strip()
         code = self.codeEdit.text().strip()
         connect_port = self.connectPortEdit.text().strip() or None
 
         if not ip or not pair_port or not code:
-            return False, "请完整填写 IP 地址、配对端口和 6 位配对码"
+            return False, None, "请完整填写 IP 地址、配对端口和 6 位配对码"
+        return True, (ip, pair_port, code, connect_port), ""
 
-        return AdbEngine.pair_and_connect(ip, pair_port, code, connect_port)
+    def validate_and_pair(self) -> Tuple[bool, str]:
+        ok, params, err = self.get_pair_params()
+        if not ok or params is None:
+            return False, err
+        return AdbEngine.pair_and_connect(*params)

@@ -35,3 +35,7 @@ Thumbs.db
 ehthumbs.db
 Desktop.ini
 $RECYCLE.BIN/
+
+# Rust & Android helper build artifacts
+rust/airlink-core/target/
+android-helper/build/

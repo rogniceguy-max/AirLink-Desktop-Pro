@@ -1,19 +1,23 @@
+import hashlib
 import os
 import time
-import subprocess
-from typing import List, Dict, Tuple, Optional
+from typing import Dict, List, Optional, Tuple
 
-ADB_BIN = os.path.join(os.path.dirname(os.path.dirname(__file__)), "bin", "adb.exe")
-if not os.path.exists(ADB_BIN):
-    ADB_BIN = "adb"
+from core.adb_protocol import default_adb
+from core.daemon_client import default_daemon
 
-THUMB_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "cache", "thumbnails")
-os.makedirs(THUMB_DIR, exist_ok=True)
+import threading
+from core.app_paths import get_thumb_dir, get_preview_dir, safe_unique_path, get_logger
 
-PREVIEW_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "cache", "preview")
-os.makedirs(PREVIEW_DIR, exist_ok=True)
+_log = get_logger("media_hub")
+_prune_lock = threading.Lock()
 
-_CREATION_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+THUMB_DIR = get_thumb_dir()
+PREVIEW_DIR = get_preview_dir()
+
+_THUMB_CACHE_MAX_BYTES = 100 * 1024 * 1024    # 100 MB
+_PREVIEW_CACHE_MAX_BYTES = 250 * 1024 * 1024  # 250 MB
+
 _PHOTO_DIRS = (
     "/sdcard/DCIM/Camera",
     "/sdcard/DCIM/Screenshots",
@@ -23,23 +27,90 @@ _PHOTO_DIRS = (
 _PHOTO_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 
 
-class MediaHub:
-    """ 对标小米官方协同：照片流转、截屏直存与快捷控制 """
+def _prune_cache_dir(cache_dir: str, max_bytes: int) -> None:
+    """LRU-style disk cache cap so thumbnails/previews never grow unbounded."""
+    try:
+        entries = []
+        total = 0
+        for name in os.listdir(cache_dir):
+            full = os.path.join(cache_dir, name)
+            if not os.path.isfile(full):
+                continue
+            try:
+                st = os.stat(full)
+                total += st.st_size
+                entries.append((st.st_mtime, st.st_size, full))
+            except OSError:
+                continue
+        if total <= max_bytes:
+            return
+        entries.sort(key=lambda x: x[0])  # oldest first
+        for _, sz, path in entries:
+            if total <= int(max_bytes * 0.8):
+                break
+            try:
+                os.remove(path)
+                total -= sz
+            except OSError:
+                pass
+    except Exception:
+        pass
 
-    # device_id -> { filename: exact_remote_path }
+
+class MediaHub:
+    """
+    照片流转、截屏直存与快捷控制（性能加固版）：
+    - 截屏改走直连 ADB TCP `exec:screencap -p`，零 `adb.exe` 子进程。
+    - 缩略图/预览缓存按 `(device_id, remote_path)` 哈希防跨目录与双设备撞名，并带容量上限自动淘汰。
+    - 守护进程在线时按批次调用 `load_photo_thumbnails_batch`，1 次 RPC 拉整批缩略图。
+    """
+
     _photo_path_index: Dict[str, Dict[str, str]] = {}
+    _photo_media_id_index: Dict[str, Dict[str, int]] = {}
+    _last_prune_ts: float = 0.0
 
     @staticmethod
     def get_desktop_dir() -> str:
-        # Check standard desktop or OneDrive redirected desktop
         onedrive_desktop = os.path.join(os.path.expanduser("~"), "OneDrive", "Desktop")
         if os.path.exists(onedrive_desktop):
             return onedrive_desktop
         return os.path.join(os.path.expanduser("~"), "Desktop")
 
     @classmethod
+    def _maybe_prune_caches(cls) -> None:
+        if not _prune_lock.acquire(blocking=False):
+            return
+        try:
+            now = time.monotonic()
+            if now - cls._last_prune_ts < 60.0:
+                return
+            cls._last_prune_ts = now
+            _prune_cache_dir(THUMB_DIR, _THUMB_CACHE_MAX_BYTES)
+            _prune_cache_dir(PREVIEW_DIR, _PREVIEW_CACHE_MAX_BYTES)
+        finally:
+            _prune_lock.release()
+
+    @classmethod
+    def _cache_key(cls, device_id: str, remote_path: str, filename: str) -> str:
+        raw = f"{device_id}|{remote_path or filename}".encode("utf-8", errors="ignore")
+        return hashlib.sha1(raw).hexdigest()[:12]
+
+    @classmethod
+    def get_thumb_cache_path(cls, device_id: str, filename: str) -> str:
+        exact = cls._photo_path_index.get(device_id, {}).get(filename, filename)
+        key = cls._cache_key(device_id, exact, filename)
+        return os.path.join(THUMB_DIR, f"{key}.webp")
+
+    @classmethod
+    def get_preview_cache_path(cls, device_id: str, remote_paths: List[str], filename: str) -> str:
+        primary = remote_paths[0] if remote_paths else filename
+        key = cls._cache_key(device_id, primary, filename)
+        _, ext = os.path.splitext(filename)
+        safe_ext = ext if ext.lower() in _PHOTO_EXTS else ".jpg"
+        return os.path.join(PREVIEW_DIR, f"{key}{safe_ext}")
+
+    @classmethod
     def resolve_remote_paths(cls, device_id: str, filename: str) -> List[str]:
-        """ 优先返回索引到的精确远端路径（单次 pull），未命中时再回退候选目录 """
         exact = cls._photo_path_index.get(device_id, {}).get(filename)
         if exact:
             return [exact]
@@ -66,22 +137,9 @@ class MediaHub:
         success_msg: str,
         timeout: int = 3,
     ) -> Tuple[bool, str]:
-        target_flag = ["-s", device_id] if device_id else []
         try:
-            res = subprocess.run(
-                [ADB_BIN] + target_flag + ["shell", shell_cmd],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                creationflags=_CREATION_FLAGS,
-            )
-            if res.returncode == 0:
-                return True, success_msg
-            return False, (res.stderr or res.stdout or "指令执行失败").strip()
-        except subprocess.TimeoutExpired:
-            return False, "ADB 指令执行超时"
+            default_adb.shell(device_id, shell_cmd, timeout=float(timeout))
+            return True, success_msg
         except Exception as e:
             return False, f"ADB 指令异常: {str(e)}"
 
@@ -89,43 +147,45 @@ class MediaHub:
     def take_screenshot_to_desktop(cls, device_id: str) -> Tuple[bool, str]:
         desktop_dir = cls.get_desktop_dir()
         filename = f"ScreenCapture_{time.strftime('%Y%m%d_%H%M%S')}.png"
-        target_path = os.path.join(desktop_dir, filename)
-
-        target_flag = ["-s", device_id] if device_id else []
-        cmd = [ADB_BIN] + target_flag + ["exec-out", "screencap", "-p"]
+        target_path = safe_unique_path(desktop_dir, filename, overwrite=False)
+        saved_name = os.path.basename(target_path)
+        tmp_path = f"{target_path}.{threading.get_ident()}.tmp"
 
         try:
-            with open(target_path, "wb") as f:
-                res = subprocess.run(
-                    cmd,
-                    stdout=f,
-                    stderr=subprocess.PIPE,
-                    timeout=8,
-                    creationflags=_CREATION_FLAGS,
-                )
-            if res.returncode == 0 and os.path.exists(target_path) and os.path.getsize(target_path) > 100:
-                return True, f"截图已保存至桌面: {filename}"
+            raw_png = default_adb.exec_out(device_id, "screencap -p", timeout=8.0)
+            if len(raw_png) > 100 and raw_png.startswith(b"\x89PNG"):
+                with open(tmp_path, "wb") as f:
+                    f.write(raw_png)
+                os.replace(tmp_path, target_path)
+                return True, f"截图已保存至桌面: {saved_name}"
             return False, "截图保存失败"
         except Exception as e:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
             return False, f"截屏异常: {str(e)}"
 
     @classmethod
+    def get_cached_preview_path(cls, device_id: str, remote_paths: List[str], filename: str) -> Optional[str]:
+        """Non-blocking cache lookup used by drag-out (`mouseMoveEvent`)."""
+        target_path = cls.get_preview_cache_path(device_id, remote_paths, filename)
+        if os.path.exists(target_path) and os.path.getsize(target_path) > 500:
+            return target_path
+        return None
+
+    @classmethod
     def pull_photo_for_preview(cls, device_id: str, remote_paths: List[str], filename: str) -> Optional[str]:
-        """ 将照片原图下载至本地缓存并返回路径，供即刻弹窗大图预览 """
-        target_path = os.path.join(PREVIEW_DIR, filename)
+        target_path = cls.get_preview_cache_path(device_id, remote_paths, filename)
         if os.path.exists(target_path) and os.path.getsize(target_path) > 500:
             return target_path
 
-        target_flag = ["-s", device_id] if device_id else []
         for rp in remote_paths:
             try:
-                res = subprocess.run(
-                    [ADB_BIN] + target_flag + ["pull", rp, target_path],
-                    capture_output=True,
-                    timeout=8,
-                    creationflags=_CREATION_FLAGS,
-                )
-                if res.returncode == 0 and os.path.exists(target_path) and os.path.getsize(target_path) > 500:
+                written = default_adb.sync_recv(device_id, rp, target_path, timeout=15.0)
+                if written > 500 and os.path.exists(target_path):
+                    cls._maybe_prune_caches()
                     return target_path
             except Exception:
                 continue
@@ -133,43 +193,50 @@ class MediaHub:
 
     @classmethod
     def get_all_photo_names(cls, device_id: str) -> List[str]:
-        """ 获取手机相册中所有照片与截屏名称，按真实修改时间跨目录倒序排列并缓存精确路径 """
-        target_flag = ["-s", device_id] if device_id else []
-        dirs_arg = " ".join(_PHOTO_DIRS)
+        if default_daemon.is_available():
+            daemon_photos = default_daemon.list_photos(device_id, limit=200)
+            if daemon_photos:
+                path_map: Dict[str, str] = {}
+                id_map: Dict[str, int] = {}
+                names: List[str] = []
+                for item in daemon_photos:
+                    name = item.get("name", "")
+                    path = item.get("path", "")
+                    mid = item.get("id")
+                    if name and name not in path_map:
+                        if path:
+                            path_map[name] = path
+                        if isinstance(mid, int):
+                            id_map[name] = mid
+                        names.append(name)
+                cls._photo_path_index[device_id] = path_map
+                cls._photo_media_id_index[device_id] = id_map
+                return names
 
-        # 优先用 find + stat 获取精确时间戳与完整路径，实现真正的跨目录按时间倒序
+        dirs_arg = " ".join(_PHOTO_DIRS)
         stat_shell = f"find {dirs_arg} -maxdepth 1 -type f -exec stat -c '%Y|%n' {{}} + 2>/dev/null"
         indexed: List[Tuple[int, str, str]] = []
         try:
-            res = subprocess.run(
-                [ADB_BIN] + target_flag + ["shell", stat_shell],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=10,
-                creationflags=_CREATION_FLAGS,
-            )
-            if res.stdout:
-                for line in res.stdout.splitlines():
-                    line = line.strip()
-                    if "|" not in line:
-                        continue
-                    ts_str, full_path = line.split("|", 1)
-                    name = os.path.basename(full_path.strip())
-                    if name and name.lower().endswith(_PHOTO_EXTS):
-                        try:
-                            mtime = int(ts_str.strip())
-                        except ValueError:
-                            mtime = 0
-                        indexed.append((mtime, full_path.strip(), name))
+            stdout = default_adb.shell(device_id, stat_shell, timeout=10.0)
+            for line in stdout.splitlines():
+                line = line.strip()
+                if "|" not in line:
+                    continue
+                ts_str, full_path = line.split("|", 1)
+                name = os.path.basename(full_path.strip())
+                if name and name.lower().endswith(_PHOTO_EXTS):
+                    try:
+                        mtime = int(ts_str.strip())
+                    except ValueError:
+                        mtime = 0
+                    indexed.append((mtime, full_path.strip(), name))
         except Exception:
             indexed = []
 
         if indexed:
             indexed.sort(key=lambda item: item[0], reverse=True)
-            path_map: Dict[str, str] = {}
-            names: List[str] = []
+            path_map = {}
+            names = []
             for _, full_path, name in indexed:
                 if name not in path_map:
                     path_map[name] = full_path
@@ -177,27 +244,18 @@ class MediaHub:
             cls._photo_path_index[device_id] = path_map
             return names
 
-        # 兼容回退：部分老旧 ROM 不支持 stat -c，回退到 ls -t 并解析目录头记录精确路径
         try:
-            res = subprocess.run(
-                [ADB_BIN] + target_flag + ["shell", f"ls -t {dirs_arg} 2>/dev/null"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=8,
-                creationflags=_CREATION_FLAGS,
-            )
+            stdout = default_adb.shell(device_id, f"ls -t {dirs_arg} 2>/dev/null", timeout=8.0)
         except Exception:
             return []
 
-        if not res.stdout or not res.stdout.strip():
+        if not stdout or not stdout.strip():
             return []
 
         current_dir = ""
         path_map = {}
         names = []
-        for raw_line in res.stdout.splitlines():
+        for raw_line in stdout.splitlines():
             line = raw_line.strip()
             if not line:
                 continue
@@ -215,37 +273,66 @@ class MediaHub:
 
     @classmethod
     def get_photo_items_page(cls, device_id: str, photo_names: List[str], start_idx: int, page_size: int = 24) -> List[Dict]:
-        """ 按分页批量获取指定范围内的照片缩略图与完整路径 """
         target_names = photo_names[start_idx : start_idx + page_size]
         if not target_names:
             return []
 
-        target_flag = ["-s", device_id] if device_id else []
-        photo_list = []
+        media_ids = cls._photo_media_id_index.get(device_id, {})
+        use_daemon = default_daemon.is_available() and bool(media_ids)
 
+        # 1. Batch-fetch missing thumbnails in 1 single RPC when daemon is active
+        missing_for_daemon: List[Tuple[str, int, str]] = []
+        if use_daemon:
+            for name in target_names:
+                thumb_local = cls.get_thumb_cache_path(device_id, name)
+                if (not os.path.exists(thumb_local) or os.path.getsize(thumb_local) == 0) and name in media_ids:
+                    missing_for_daemon.append((name, media_ids[name], thumb_local))
+
+            if missing_for_daemon:
+                batch_map = default_daemon.load_photo_thumbnails_batch(
+                    device_id, [m[1] for m in missing_for_daemon], size_px=200
+                )
+                for _name, mid, thumb_local in missing_for_daemon:
+                    webp = batch_map.get(mid)
+                    if webp:
+                        tmp_out = thumb_local + ".tmp"
+                        try:
+                            with open(tmp_out, "wb") as f:
+                                f.write(webp)
+                            os.replace(tmp_out, thumb_local)
+                        except OSError:
+                            pass
+
+        # 2. Fallback atomic thumbnail generation for any remaining uncached items
+        photo_list = []
         for name in target_names:
             check_paths = cls.resolve_remote_paths(device_id, name)
-            thumb_local = os.path.join(THUMB_DIR, f"thumb_{name}")
+            thumb_local = cls.get_thumb_cache_path(device_id, name)
 
             if not os.path.exists(thumb_local) or os.path.getsize(thumb_local) == 0:
+                part_file = thumb_local + ".orig.part"
+                tmp_out = thumb_local + ".tmp"
                 for rp in check_paths:
                     try:
-                        pull_res = subprocess.run(
-                            [ADB_BIN] + target_flag + ["pull", rp, thumb_local],
-                            capture_output=True,
-                            timeout=4,
-                            creationflags=_CREATION_FLAGS,
-                        )
+                        written = default_adb.sync_recv(device_id, rp, part_file, timeout=8.0)
                     except Exception:
                         continue
-                    if pull_res.returncode == 0 and os.path.exists(thumb_local):
+                    if written > 0 and os.path.exists(part_file):
                         try:
                             from PIL import Image
-                            with Image.open(thumb_local) as img:
+                            with Image.open(part_file) as img:
                                 img.thumbnail((200, 200))
-                                img.save(thumb_local)
+                                img.save(tmp_out, format="WEBP", quality=78)
+                            os.replace(tmp_out, thumb_local)
                         except Exception:
                             pass
+                        finally:
+                            for p in (part_file, tmp_out):
+                                if os.path.exists(p):
+                                    try:
+                                        os.remove(p)
+                                    except OSError:
+                                        pass
                         break
 
             photo_list.append({
@@ -254,6 +341,7 @@ class MediaHub:
                 "thumb_local": thumb_local,
             })
 
+        cls._maybe_prune_caches()
         return photo_list
 
     @classmethod
@@ -264,19 +352,14 @@ class MediaHub:
     @classmethod
     def pull_photo_to_desktop(cls, device_id: str, remote_paths: List[str], filename: str) -> Tuple[bool, str]:
         desktop_dir = cls.get_desktop_dir()
-        target_path = os.path.join(desktop_dir, filename)
+        target_path = safe_unique_path(desktop_dir, filename, overwrite=False)
+        saved_name = os.path.basename(target_path)
 
-        target_flag = ["-s", device_id] if device_id else []
         for rp in remote_paths:
             try:
-                res = subprocess.run(
-                    [ADB_BIN] + target_flag + ["pull", rp, target_path],
-                    capture_output=True,
-                    timeout=10,
-                    creationflags=_CREATION_FLAGS,
-                )
-                if res.returncode == 0 and os.path.exists(target_path):
-                    return True, f"照片已导出至桌面: {filename}"
+                written = default_adb.sync_recv(device_id, rp, target_path, timeout=20.0)
+                if written > 0 and os.path.exists(target_path):
+                    return True, f"照片已导出至桌面: {saved_name}"
             except Exception:
                 continue
 
@@ -317,10 +400,8 @@ class MediaHub:
 
     @classmethod
     def swipe_up(cls, device_id: str) -> Tuple[bool, str]:
-        """ 短视频/资讯智能上滑翻页 """
         return cls._run_adb_shell(device_id, "input swipe 540 1500 540 450 220", "已执行上滑切换")
 
     @classmethod
     def swipe_down(cls, device_id: str) -> Tuple[bool, str]:
-        """ 短视频/资讯智能下滑翻页 """
         return cls._run_adb_shell(device_id, "input swipe 540 450 540 1500 220", "已执行下滑切换")

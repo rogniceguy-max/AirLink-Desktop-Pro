@@ -1,0 +1,16 @@
+[package]
+name = "airlink-core"
+version = "0.1.0"
+edition = "2021"
+description = "Reusable Rust ADB TCP wire protocol core for AirLink-Desktop-Pro (PyO3 + future Tauri v2)"
+
+[lib]
+name = "airlink_core"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+python = ["dep:pyo3"]
+
+[dependencies]
+pyo3 = { version = "0.23", features = ["extension-module"], optional = true }
