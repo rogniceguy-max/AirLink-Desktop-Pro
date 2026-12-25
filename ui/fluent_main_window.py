@@ -1,13 +1,14 @@
 import os
 import json
 import time
+import threading
 from typing import List, Dict, Optional, Callable, Any
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel,
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QGridLayout, QFrame, QSizePolicy, QApplication, QFileDialog
 )
 from PyQt6.QtCore import Qt, QSize, QPoint, QMimeData, QUrl, QTimer, QThread, pyqtSignal as Signal
-from PyQt6.QtGui import QDragEnterEvent, QDropEvent, QIcon, QPixmap, QCursor, QDrag
+from PyQt6.QtGui import QDragEnterEvent, QDropEvent, QIcon, QPixmap, QCursor, QDrag, QKeySequence, QShortcut
 
 from qfluentwidgets import (
     FluentWindow, NavigationItemPosition, ScrollArea,
@@ -33,69 +34,69 @@ from ui.fluent_photo_preview import PhotoPreviewDialog
 from ui.fluent_file_explorer import FileExplorerWidget
 from ui.fluent_tablet_dialog import TabletAppPickerDialog
 
-SUBTITLE_COLOR = "rgba(255, 255, 255, 0.6)"
+from core.otp_extractor import OtpClipboardGuard
+from core.url_handoff import extract_safe_url, is_pure_url, open_url_on_pc, push_url_to_phone
+from ui.command_palette import CommandPaletteDialog
+from ui.theme_tokens import AmbientBackdropWidget, HairlineDivider, TOKENS, build_borderless_qss
 from core.app_paths import (
-    APP_AUMID, get_settings_path, get_icon_dir, atomic_write_json, get_logger
+    APP_AUMID, APP_DISPLAY_NAME, get_settings_path, get_icon_dir, atomic_write_json, get_logger
 )
 from core.daemon_client import default_daemon
+
+SUBTITLE_COLOR = TOKENS["text_secondary"]
+_HOTKEY_ID_PALETTE = 0xA11C
 
 _log = get_logger("main_window")
 SETTINGS_FILE = get_settings_path()
 
 def create_page_header(title_text: str, subtitle_text: str, parent: QWidget) -> QVBoxLayout:
-    """ 创建全界面统一规范的页面头部 严格无任何括号 """
+    """ 创建全界面统一规范的无边框页面头部 """
     header_box = QVBoxLayout()
     header_box.setSpacing(2)
-    
+
     title = TitleLabel(title_text, parent)
-    title.setStyleSheet("font-size: 22px; font-weight: 600; color: #ffffff;")
+    title.setStyleSheet(f"font-size: 22px; font-weight: 600; color: {TOKENS['text_primary']};")
     header_box.addWidget(title)
-    
+
     subtitle = CaptionLabel(subtitle_text, parent)
     subtitle.setStyleSheet(f"font-size: 12px; color: {SUBTITLE_COLOR};")
     header_box.addWidget(subtitle)
-    
+
     return header_box
 
 
 # -------------------------------------------------------------------------
-# 1. Custom Status Capsule
+# 1. Custom Status Capsule (6px 语义状态点 + 无边框轻量药丸)
 # -------------------------------------------------------------------------
-class StatusCapsule(QLabel):
-    """ 设备在线/离线状态胶囊 """
+class StatusCapsule(QWidget):
+    """ 极简无边框设备在线/离线状态点 """
     def __init__(self, parent=None):
-        super().__init__(None)
-        self.setFixedHeight(30)
-        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        super().__init__(parent)
+        self.setFixedHeight(26)
+        self.setObjectName("statusPill")
+        self.setStyleSheet(
+            f"QWidget#statusPill {{ background-color: {TOKENS['bg_elevated_1']}; border: none; border-radius: 13px; }}"
+        )
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 0, 11, 0)
+        lay.setSpacing(6)
+        self._dot = QWidget(self)
+        self._dot.setFixedSize(6, 6)
+        self._lbl = QLabel("离线", self)
+        self._lbl.setStyleSheet(f"color: {TOKENS['text_secondary']}; font-size: 12px; font-weight: 600; background: transparent;")
+        lay.addWidget(self._dot)
+        lay.addWidget(self._lbl)
         self.set_offline()
 
     def set_online(self):
-        self.setText("● 在线")
-        self.setStyleSheet("""
-            StatusCapsule {
-                background-color: rgba(16, 185, 129, 0.15);
-                border: 1px solid rgba(16, 185, 129, 0.4);
-                border-radius: 15px;
-                color: #34d399;
-                font-size: 13px;
-                font-weight: 600;
-                padding: 0px 14px;
-            }
-        """)
+        self._dot.setStyleSheet(f"background-color: {TOKENS['dot_online']}; border-radius: 3px;")
+        self._lbl.setText("在线")
+        self._lbl.setStyleSheet(f"color: {TOKENS['text_primary']}; font-size: 12px; font-weight: 600; background: transparent;")
 
     def set_offline(self):
-        self.setText("● 离线")
-        self.setStyleSheet("""
-            StatusCapsule {
-                background-color: rgba(239, 68, 68, 0.15);
-                border: 1px solid rgba(239, 68, 68, 0.4);
-                border-radius: 15px;
-                color: #f87171;
-                font-size: 13px;
-                font-weight: 600;
-                padding: 0px 14px;
-            }
-        """)
+        self._dot.setStyleSheet(f"background-color: {TOKENS['dot_offline']}; border-radius: 3px;")
+        self._lbl.setText("离线")
+        self._lbl.setStyleSheet(f"color: {TOKENS['text_secondary']}; font-size: 12px; font-weight: 600; background: transparent;")
 
 
 # -------------------------------------------------------------------------
@@ -165,23 +166,34 @@ class WorkspaceInterface(ScrollArea):
         super().__init__(None)
         self.main_win = main_win
         self.setObjectName("workspaceInterface")
-        self.view = QWidget(self)
+        self.view = AmbientBackdropWidget(self)
+        self.view.setObjectName("borderlessCanvas")
         self.setWidget(self.view)
         self.setWidgetResizable(True)
         self.enableTransparentBackground()
 
         self.layout = QVBoxLayout(self.view)
-        self.layout.setContentsMargins(28, 20, 28, 20)
-        self.layout.setSpacing(16)
+        self.layout.setContentsMargins(32, 24, 32, 24)
+        self.layout.setSpacing(20)
 
-        # Header
-        header_box = create_page_header("协同主页", "管理并操控您的移动设备 畅享低延迟多窗口与大屏平板协同", self.view)
-        self.layout.addLayout(header_box)
+        # Top Header Row + Command Palette Trigger
+        top_row = QHBoxLayout()
+        header_box = create_page_header("协同主页", "极简无边框跨屏协同 · 支持高帧率音频回传与全局命令面板", self.view)
+        top_row.addLayout(header_box)
+        top_row.addStretch()
 
-        # Device Status Card
-        self.device_card = CardWidget(self.view)
+        self.btn_palette = QPushButton("命令面板  Ctrl+K", self.view)
+        self.btn_palette.setProperty("airlinkCta", "secondary")
+        self.btn_palette.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_palette.setFixedHeight(34)
+        self.btn_palette.clicked.connect(self.main_win.open_command_palette)
+        top_row.addWidget(self.btn_palette, alignment=Qt.AlignmentFlag.AlignVCenter)
+        self.layout.addLayout(top_row)
+
+        # Device Status Strip (无边框通栏)
+        self.device_card = QWidget(self.view)
         d_layout = QHBoxLayout(self.device_card)
-        d_layout.setContentsMargins(16, 14, 16, 14)
+        d_layout.setContentsMargins(0, 4, 0, 4)
         d_layout.setSpacing(14)
 
         self.status_capsule = StatusCapsule(self.device_card)
@@ -190,7 +202,7 @@ class WorkspaceInterface(ScrollArea):
         dev_text_box = QVBoxLayout()
         dev_text_box.setSpacing(2)
         self.lbl_device_name = SubtitleLabel("未检测到在线设备", self.device_card)
-        self.lbl_device_details = CaptionLabel("请使用 USB 数据线连接手机 或使用右上角无线配对向导接入", self.device_card)
+        self.lbl_device_details = CaptionLabel("请使用 USB 数据线连接手机 或点击右侧无线配对向导接入", self.device_card)
         self.lbl_device_details.setStyleSheet(f"font-size: 12px; color: {SUBTITLE_COLOR};")
         dev_text_box.addWidget(self.lbl_device_name)
         dev_text_box.addWidget(self.lbl_device_details)
@@ -198,49 +210,60 @@ class WorkspaceInterface(ScrollArea):
 
         d_layout.addStretch()
 
-        # Multi-device ComboBox
         self.combo_devices = ComboBox(self.device_card)
         self.combo_devices.setFixedWidth(160)
         self.combo_devices.currentIndexChanged.connect(self.main_win.on_device_combobox_changed)
         self.combo_devices.setVisible(False)
         d_layout.addWidget(self.combo_devices)
 
-        self.btn_pair = PushButton("无线配对向导", self.device_card, FIF.WIFI)
+        self.btn_pair = QPushButton("无线配对向导", self.device_card)
+        self.btn_pair.setProperty("airlinkCta", "secondary")
+        self.btn_pair.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_pair.clicked.connect(self.main_win.open_pair_dialog)
         d_layout.addWidget(self.btn_pair)
 
-        self.btn_refresh = PushButton("扫描刷新", self.device_card, FIF.SYNC)
+        self.btn_refresh = QPushButton("扫描刷新", self.device_card)
+        self.btn_refresh.setProperty("airlinkCta", "ghost")
+        self.btn_refresh.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_refresh.clicked.connect(self.main_win.manual_refresh_devices)
         d_layout.addWidget(self.btn_refresh)
 
         self.layout.addWidget(self.device_card)
 
-        # mDNS 无线设备发现卡片
-        self.mdns_card = CardWidget(self.view)
+        # mDNS 无线设备发现轻量浮条
+        self.mdns_card = QWidget(self.view)
+        self.mdns_card.setObjectName("mdnsStrip")
+        self.mdns_card.setStyleSheet(
+            f"QWidget#mdnsStrip {{ background-color: {TOKENS['bg_elevated_1']}; border: none; border-radius: 12px; }}"
+        )
         m_layout = QHBoxLayout(self.mdns_card)
         m_layout.setContentsMargins(16, 10, 16, 10)
         self.lbl_mdns_info = CaptionLabel("发现局域网无线调试设备", self.mdns_card)
-        self.lbl_mdns_info.setStyleSheet("color: #38bdf8; font-weight: 600; font-size: 13px;")
+        self.lbl_mdns_info.setStyleSheet(f"color: {TOKENS['text_primary']}; font-weight: 600; font-size: 13px; background: transparent;")
         m_layout.addWidget(self.lbl_mdns_info)
         m_layout.addStretch()
-        self.btn_mdns_connect = PrimaryPushButton("一键直连", self.mdns_card, FIF.CONNECT)
-        self.btn_mdns_connect.setFixedHeight(30)
+        self.btn_mdns_connect = QPushButton("一键直连", self.mdns_card)
+        self.btn_mdns_connect.setProperty("airlinkCta", "primary")
+        self.btn_mdns_connect.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_mdns_connect.setFixedHeight(32)
         self.btn_mdns_connect.clicked.connect(self.main_win.connect_discovered_mdns)
         m_layout.addWidget(self.btn_mdns_connect)
         self.mdns_card.setVisible(False)
         self.layout.addWidget(self.mdns_card)
 
-        # Hero Screen Mirror Card
-        self.hero_card = CardWidget(self.view)
+        self.layout.addWidget(HairlineDivider(self.view))
+
+        # Hero Screen Mirror Section (无边框高对比主 CTA)
+        self.hero_card = QWidget(self.view)
         hero_layout = QVBoxLayout(self.hero_card)
-        hero_layout.setContentsMargins(18, 16, 18, 16)
-        hero_layout.setSpacing(12)
+        hero_layout.setContentsMargins(0, 4, 0, 4)
+        hero_layout.setSpacing(14)
 
         hero_top = QHBoxLayout()
         hero_text = QVBoxLayout()
-        hero_text.setSpacing(2)
+        hero_text.setSpacing(3)
         h_title = SubtitleLabel("跨屏协同体验", self.hero_card)
-        h_desc = CaptionLabel("Direct3D 11 硬件硬解 支持物理息屏与键盘打字输入直通", self.hero_card)
+        h_desc = CaptionLabel("Direct3D 11 硬件硬解 · 支持无边框投屏、息屏操控、音频回传与物理键盘直通", self.hero_card)
         h_desc.setStyleSheet(f"font-size: 12px; color: {SUBTITLE_COLOR};")
         hero_text.addWidget(h_title)
         hero_text.addWidget(h_desc)
@@ -248,21 +271,23 @@ class WorkspaceInterface(ScrollArea):
 
         hero_top.addStretch()
 
-        self.btn_launch_desktop = PushButton("平板与桌面模式", self.hero_card, FIF.TILES)
+        self.btn_launch_desktop = QPushButton("平板与桌面模式", self.hero_card)
+        self.btn_launch_desktop.setProperty("airlinkCta", "secondary")
+        self.btn_launch_desktop.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_launch_desktop.setFixedHeight(38)
         self.btn_launch_desktop.clicked.connect(self.main_win.launch_desktop_mode)
         hero_top.addWidget(self.btn_launch_desktop)
 
-        self.btn_launch_mirror = PrimaryPushButton("启动主屏协同", self.hero_card, FIF.VIDEO)
+        self.btn_launch_mirror = QPushButton("启动主屏协同", self.hero_card)
+        self.btn_launch_mirror.setProperty("airlinkCta", "primary")
+        self.btn_launch_mirror.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_launch_mirror.setFixedHeight(38)
         self.btn_launch_mirror.clicked.connect(self.main_win.launch_main_mirror)
         hero_top.addWidget(self.btn_launch_mirror)
         hero_layout.addLayout(hero_top)
 
-        # Controls row
         ctrl_row = QHBoxLayout()
         ctrl_row.setSpacing(12)
-
         self.sw_screen_off = SwitchButton(self.hero_card)
         self.sw_screen_off.setChecked(True)
         self.sw_screen_off.setOnText("")
@@ -270,18 +295,19 @@ class WorkspaceInterface(ScrollArea):
         ctrl_row.addWidget(BodyLabel("息屏启动:", self.hero_card))
         ctrl_row.addWidget(self.sw_screen_off)
         ctrl_row.addStretch()
-
         hero_layout.addLayout(ctrl_row)
         self.layout.addWidget(self.hero_card)
 
-        # Quick Actions Card
-        self.tools_card = CardWidget(self.view)
+        self.layout.addWidget(HairlineDivider(self.view))
+
+        # Quick Actions Section (无边框轻量药丸组)
+        self.tools_card = QWidget(self.view)
         tools_layout = QVBoxLayout(self.tools_card)
-        tools_layout.setContentsMargins(18, 16, 18, 16)
+        tools_layout.setContentsMargins(0, 4, 0, 4)
         tools_layout.setSpacing(12)
 
         t_title = SubtitleLabel("设备快捷操作", self.tools_card)
-        t_desc = CaptionLabel("截屏直存 屏幕旋转与无线模式切换", self.tools_card)
+        t_desc = CaptionLabel("截屏直存、屏幕旋转、剪贴板链接瞬移至手机与无线模式切换", self.tools_card)
         t_desc.setStyleSheet(f"font-size: 12px; color: {SUBTITLE_COLOR};")
         tools_layout.addWidget(t_title)
         tools_layout.addWidget(t_desc)
@@ -289,33 +315,51 @@ class WorkspaceInterface(ScrollArea):
         tools_row = QHBoxLayout()
         tools_row.setSpacing(10)
 
-        self.btn_screenshot = PushButton("截屏直存桌面", self.tools_card, FIF.PHOTO)
+        self.btn_screenshot = QPushButton("截屏直存桌面", self.tools_card)
+        self.btn_screenshot.setProperty("airlinkCta", "secondary")
+        self.btn_screenshot.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_screenshot.clicked.connect(self.main_win.take_screenshot)
         tools_row.addWidget(self.btn_screenshot)
 
-        self.btn_rotate = PushButton("旋转屏幕", self.tools_card, FIF.ROTATE)
+        self.btn_rotate = QPushButton("旋转屏幕", self.tools_card)
+        self.btn_rotate.setProperty("airlinkCta", "secondary")
+        self.btn_rotate.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_rotate.clicked.connect(self.main_win.rotate_screen)
         tools_row.addWidget(self.btn_rotate)
 
-        self.btn_switch_wireless = PushButton("一键转无线", self.tools_card, FIF.SHARE)
+        self.btn_open_url_phone = QPushButton("手机打开链接", self.tools_card)
+        self.btn_open_url_phone.setProperty("airlinkCta", "secondary")
+        self.btn_open_url_phone.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_open_url_phone.setToolTip("读取输入框或剪贴板中的链接，直接在手机浏览器打开")
+        self.btn_open_url_phone.clicked.connect(lambda: self.main_win.push_url_to_phone_action())
+        tools_row.addWidget(self.btn_open_url_phone)
+
+        self.btn_switch_wireless = QPushButton("一键转无线", self.tools_card)
+        self.btn_switch_wireless.setProperty("airlinkCta", "secondary")
+        self.btn_switch_wireless.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_switch_wireless.clicked.connect(self.main_win.switch_to_wireless)
         tools_row.addWidget(self.btn_switch_wireless)
 
-        self.btn_disconnect = PushButton("断开连接", self.tools_card, FIF.CLOSE)
+        self.btn_disconnect = QPushButton("断开连接", self.tools_card)
+        self.btn_disconnect.setProperty("airlinkCta", "ghost")
+        self.btn_disconnect.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_disconnect.clicked.connect(self.main_win.disconnect_device)
         tools_row.addWidget(self.btn_disconnect)
 
+        tools_row.addStretch()
         tools_layout.addLayout(tools_row)
         self.layout.addWidget(self.tools_card)
 
-        # Quick Text Injection Card (快捷文本直投)
-        self.text_inject_card = CardWidget(self.view)
+        self.layout.addWidget(HairlineDivider(self.view))
+
+        # Quick Text & URL Injection Section
+        self.text_inject_card = QWidget(self.view)
         ti_layout = QVBoxLayout(self.text_inject_card)
-        ti_layout.setContentsMargins(18, 16, 18, 16)
+        ti_layout.setContentsMargins(0, 4, 0, 4)
         ti_layout.setSpacing(10)
 
-        ti_title = SubtitleLabel("快捷文本直投", self.text_inject_card)
-        ti_desc = CaptionLabel("使用电脑微软拼音或搜狗输入法打字 按回车键直接毫秒级投递至手机当前输入框", self.text_inject_card)
+        ti_title = SubtitleLabel("快捷文本与链接直投", self.text_inject_card)
+        ti_desc = CaptionLabel("使用电脑输入法打字按回车投递至手机当前光标处，或粘贴链接点击手机打开", self.text_inject_card)
         ti_desc.setStyleSheet(f"font-size: 12px; color: {SUBTITLE_COLOR};")
         ti_layout.addWidget(ti_title)
         ti_layout.addWidget(ti_desc)
@@ -323,11 +367,13 @@ class WorkspaceInterface(ScrollArea):
         ti_row = QHBoxLayout()
         ti_row.setSpacing(10)
         self.input_text = LineEdit(self.text_inject_card)
-        self.input_text.setPlaceholderText("在此输入中文文本或长网址 按回车立即直投手机...")
+        self.input_text.setPlaceholderText("在此输入中文文本或 http/https 网址，按回车立即直投手机...")
         self.input_text.returnPressed.connect(self.main_win.send_quick_text)
         ti_row.addWidget(self.input_text)
 
-        self.btn_send_text = PrimaryPushButton("发送到手机", self.text_inject_card, FIF.SEND)
+        self.btn_send_text = QPushButton("发送到手机", self.text_inject_card)
+        self.btn_send_text.setProperty("airlinkCta", "primary")
+        self.btn_send_text.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.btn_send_text.setFixedHeight(34)
         self.btn_send_text.clicked.connect(self.main_win.send_quick_text)
         ti_row.addWidget(self.btn_send_text)
@@ -341,11 +387,12 @@ class WorkspaceInterface(ScrollArea):
         if not target:
             self.status_capsule.set_offline()
             self.lbl_device_name.setText("未检测到在线设备")
-            self.lbl_device_details.setText("请使用 USB 数据线连接手机 或使用右上角无线配对向导接入")
+            self.lbl_device_details.setText("请使用 USB 数据线连接手机 或点击右侧无线配对向导接入")
             self.btn_launch_mirror.setEnabled(False)
             self.btn_launch_desktop.setEnabled(False)
             self.btn_screenshot.setEnabled(False)
             self.btn_rotate.setEnabled(False)
+            self.btn_open_url_phone.setEnabled(False)
             self.btn_switch_wireless.setEnabled(False)
             self.btn_disconnect.setEnabled(False)
             self.input_text.setEnabled(False)
@@ -353,16 +400,17 @@ class WorkspaceInterface(ScrollArea):
         else:
             self.status_capsule.set_online()
             conn_str = f"5GHz Wi-Fi {target['ip']}" if target["is_wireless"] else "USB 高速直连"
-            bat_str = f" • 电池: {target['battery']['level']}%" if target.get("battery") else ""
-            lat_str = f" • 延迟: {target['latency_ms']}ms" if target.get("latency_ms") else ""
+            bat_str = f" · 电池 {target['battery']['level']}%" if target.get("battery") else ""
+            lat_str = f" · 延迟 {target['latency_ms']}ms" if target.get("latency_ms") else ""
 
             self.lbl_device_name.setText(f"{target['brand']} {target['model']}")
-            self.lbl_device_details.setText(f"设备号: {target['id']} • 方式: {conn_str}{bat_str}{lat_str}")
+            self.lbl_device_details.setText(f"设备号 {target['id']} · {conn_str}{bat_str}{lat_str}")
 
             self.btn_launch_mirror.setEnabled(True)
             self.btn_launch_desktop.setEnabled(True)
             self.btn_screenshot.setEnabled(True)
             self.btn_rotate.setEnabled(True)
+            self.btn_open_url_phone.setEnabled(True)
             self.btn_switch_wireless.setEnabled(not target["is_wireless"])
             self.btn_disconnect.setEnabled(True)
             self.input_text.setEnabled(True)
@@ -506,13 +554,14 @@ class AppHubInterface(ScrollArea):
                 item.widget().deleteLater()
         self.app_cards.clear()
         
-        loading_card = SimpleCardWidget(self.grid_widget)
-        l_layout = QVBoxLayout(loading_card)
-        l_layout.setContentsMargins(20, 40, 20, 40)
-        l_lbl = SubtitleLabel("正在快速同步已安装应用列表与原生图标...", loading_card)
+        loading_box = QWidget(self.grid_widget)
+        l_layout = QVBoxLayout(loading_box)
+        l_layout.setContentsMargins(20, 48, 20, 48)
+        l_lbl = SubtitleLabel("正在快速同步已安装应用列表与原生图标...", loading_box)
+        l_lbl.setStyleSheet(f"color: {TOKENS['text_secondary']};")
         l_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         l_layout.addWidget(l_lbl)
-        self.grid_layout.addWidget(loading_card, 0, 0)
+        self.grid_layout.addWidget(loading_box, 0, 0)
 
     def _on_search_text_changed(self, text: str):
         self._pending_query = text
@@ -533,13 +582,14 @@ class AppHubInterface(ScrollArea):
             self.app_cards.clear()
 
             if not apps:
-                empty_card = SimpleCardWidget(self.grid_widget)
-                e_layout = QVBoxLayout(empty_card)
-                e_layout.setContentsMargins(20, 40, 20, 40)
-                e_lbl = SubtitleLabel("暂未检测到应用列表 请先连接设备并点击扫描刷新", empty_card)
+                empty_box = QWidget(self.grid_widget)
+                e_layout = QVBoxLayout(empty_box)
+                e_layout.setContentsMargins(20, 48, 20, 48)
+                e_lbl = SubtitleLabel("暂未检测到应用列表 请先连接设备并点击扫描刷新", empty_box)
+                e_lbl.setStyleSheet(f"color: {TOKENS['text_secondary']};")
                 e_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 e_layout.addWidget(e_lbl)
-                self.grid_layout.addWidget(empty_card, 0, 0)
+                self.grid_layout.addWidget(empty_box, 0, 0)
                 return
 
             cols = self.calculate_cols()
@@ -652,10 +702,10 @@ class SettingsInterface(ScrollArea):
         header_box = create_page_header("偏好设置", "根据网络环境与设备性能微调画质与高级选项 配置自动持久化保存", self.view)
         self.layout.addLayout(header_box)
 
-        # Quality Card
-        q_card = CardWidget(self.view)
+        # Quality Section (无边框分区)
+        q_card = QWidget(self.view)
         ql = QVBoxLayout(q_card)
-        ql.setContentsMargins(18, 16, 18, 16)
+        ql.setContentsMargins(0, 6, 0, 6)
         ql.setSpacing(14)
         ql.addWidget(SubtitleLabel("画质与性能预设", q_card))
 
@@ -712,11 +762,12 @@ class SettingsInterface(ScrollArea):
         ql.addLayout(k_row)
 
         self.layout.addWidget(q_card)
+        self.layout.addWidget(HairlineDivider(self.view))
 
-        # Features Card
-        f_card = CardWidget(self.view)
+        # Features Section (无边框分区)
+        f_card = QWidget(self.view)
         fl = QVBoxLayout(f_card)
-        fl.setContentsMargins(18, 16, 18, 16)
+        fl.setContentsMargins(0, 6, 0, 6)
         fl.setSpacing(14)
         fl.addWidget(SubtitleLabel("系统级协同特性", f_card))
 
@@ -768,6 +819,42 @@ class SettingsInterface(ScrollArea):
         sw4_row.addWidget(self.sw_notification)
         fl.addLayout(sw4_row)
 
+        # Borderless Mirror Switch
+        sw5_row = QHBoxLayout()
+        sw5_row.addWidget(BodyLabel("无边框投屏窗口 隐藏系统标题栏与窗框:", f_card))
+        sw5_row.addStretch()
+        self.sw_borderless = SwitchButton(f_card)
+        self.sw_borderless.setChecked(True)
+        self.sw_borderless.setOnText("")
+        self.sw_borderless.setOffText("")
+        self.sw_borderless.checkedChanged.connect(self.save_config)
+        sw5_row.addWidget(self.sw_borderless)
+        fl.addLayout(sw5_row)
+
+        # OTP Auto-Extraction & 60s Auto-Wipe Switch
+        sw6_row = QHBoxLayout()
+        sw6_row.addWidget(BodyLabel("验证码自动提取 静默复制并在 60 秒后自动清除:", f_card))
+        sw6_row.addStretch()
+        self.sw_otp_auto = SwitchButton(f_card)
+        self.sw_otp_auto.setChecked(True)
+        self.sw_otp_auto.setOnText("")
+        self.sw_otp_auto.setOffText("")
+        self.sw_otp_auto.checkedChanged.connect(self.save_config)
+        sw6_row.addWidget(self.sw_otp_auto)
+        fl.addLayout(sw6_row)
+
+        # Bidirectional URL Handoff Switch
+        sw7_row = QHBoxLayout()
+        sw7_row.addWidget(BodyLabel("链接双向瞬移 手机复制网址时在电脑一键打开:", f_card))
+        sw7_row.addStretch()
+        self.sw_url_handoff = SwitchButton(f_card)
+        self.sw_url_handoff.setChecked(True)
+        self.sw_url_handoff.setOnText("")
+        self.sw_url_handoff.setOffText("")
+        self.sw_url_handoff.checkedChanged.connect(self.save_config)
+        sw7_row.addWidget(self.sw_url_handoff)
+        fl.addLayout(sw7_row)
+
         self.layout.addWidget(f_card)
         self.layout.addStretch()
 
@@ -782,7 +869,10 @@ class SettingsInterface(ScrollArea):
             "stay_awake": self.sw_stay_awake.isChecked(),
             "audio": self.sw_audio.isChecked(),
             "always_on_top": self.sw_top.isChecked(),
-            "notifications": self.sw_notification.isChecked()
+            "notifications": self.sw_notification.isChecked(),
+            "borderless_mirror": self.sw_borderless.isChecked(),
+            "otp_auto_copy": self.sw_otp_auto.isChecked(),
+            "url_handoff": self.sw_url_handoff.isChecked(),
         }
 
     def save_config(self):
@@ -831,6 +921,9 @@ class SettingsInterface(ScrollArea):
             self.sw_top.setChecked(cfg.get("always_on_top", True))
             notif_en = cfg.get("notifications", True)
             self.sw_notification.setChecked(notif_en)
+            self.sw_borderless.setChecked(cfg.get("borderless_mirror", True))
+            self.sw_otp_auto.setChecked(cfg.get("otp_auto_copy", True))
+            self.sw_url_handoff.setChecked(cfg.get("url_handoff", True))
             if hasattr(self.main_win, "notif_worker"):
                 self.main_win.notif_worker.set_enabled(notif_en)
         except Exception:
@@ -841,6 +934,8 @@ class SettingsInterface(ScrollArea):
 # 9. Main Window: FluentWindow
 # -------------------------------------------------------------------------
 class FluentMainWindow(FluentWindow):
+    _otp_dispatch_signal = Signal(object)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("AirLink Pro")
@@ -865,9 +960,29 @@ class FluentMainWindow(FluentWindow):
         self._current_mdns_candidate: Optional[Dict] = None
         self._preview_dialogs: List[PhotoPreviewDialog] = []
         self._async_tasks: set = set()
+        self._focus_mode: bool = False
+        self._global_hotkey_registered: bool = False
 
         self.setAcceptDrops(True)
         self.init_interfaces()
+        self.setStyleSheet(build_borderless_qss())
+
+        # OTP 剪贴板 60 秒安全自动清除守护（跨线程回主线程执行）
+        self._otp_dispatch_signal.connect(lambda fn: fn())
+        self.otp_guard = OtpClipboardGuard(
+            ttl_seconds=60.0,
+            dispatch_fn=self._otp_dispatch_signal.emit,
+            on_wiped=self._on_otp_wiped,
+        )
+
+        # 全局命令面板 + 应用内快捷键 (Ctrl+K / Ctrl+S) + Windows 全局 Alt+Space
+        self.command_palette = CommandPaletteDialog(self)
+        self.command_palette.action_triggered.connect(self._on_palette_action)
+        self._sc_palette = QShortcut(QKeySequence("Ctrl+K"), self)
+        self._sc_palette.activated.connect(self.open_command_palette)
+        self._sc_focus = QShortcut(QKeySequence("Ctrl+S"), self)
+        self._sc_focus.activated.connect(self.toggle_focus_mode)
+        self._register_global_hotkey()
 
         # Unified 28px Bottom Status Bar & Transfer Queue Drawer
         self.transfer_drawer = TransferQueueDrawer(self.transfer_mgr, self)
@@ -893,8 +1008,9 @@ class FluentMainWindow(FluentWindow):
         self.scan_worker.mdns_updated.connect(self.on_mdns_updated)
         self.scan_worker.start()
 
-        # Background Clipboard Sync Worker
+        # Background Clipboard Sync Worker (支持手机剪贴板 URL 瞬移提示)
         self.clip_worker = ClipboardSyncWorker("", None)
+        self.clip_worker.remote_url_detected.connect(self.on_remote_url_detected)
         self.clip_worker.start()
 
         # Background Notification Worker (严格同步偏好设置开闭状态)
@@ -973,7 +1089,128 @@ class FluentMainWindow(FluentWindow):
         self.settings_interface = SettingsInterface(self, self)
         self.addSubInterface(self.settings_interface, FIF.SETTING, "偏好设置", NavigationItemPosition.BOTTOM)
 
-        self.navigationInterface.setExpandWidth(200)
+        self.navigationInterface.setExpandWidth(188)
+        if hasattr(self.navigationInterface, "setCollapsible"):
+            self.navigationInterface.setCollapsible(True)
+        if hasattr(self.navigationInterface, "setMinimumExpandWidth"):
+            self.navigationInterface.setMinimumExpandWidth(1180)
+
+
+    # -------------------------------------------------------------
+    # V3: Global Command Palette, Focus Mode, URL Handoff, OTP Wipe
+    # -------------------------------------------------------------
+    def _register_global_hotkey(self):
+        if os.name != "nt":
+            return
+        try:
+            import ctypes
+            MOD_ALT = 0x0001
+            VK_SPACE = 0x20
+            hwnd = int(self.winId())
+            if ctypes.windll.user32.RegisterHotKey(hwnd, _HOTKEY_ID_PALETTE, MOD_ALT, VK_SPACE):
+                self._global_hotkey_registered = True
+        except Exception as e:
+            _log.debug("Global hotkey Alt+Space registration skipped: %s", e)
+
+    def _unregister_global_hotkey(self):
+        if os.name != "nt" or not self._global_hotkey_registered:
+            return
+        try:
+            import ctypes
+            ctypes.windll.user32.UnregisterHotKey(int(self.winId()), _HOTKEY_ID_PALETTE)
+        except Exception:
+            pass
+        self._global_hotkey_registered = False
+
+    def open_command_palette(self):
+        dev_id = self.selected_device["id"] if self.selected_device else ""
+        self.command_palette.set_context(dev_id, self.installed_apps)
+        self.command_palette.open_centered(self)
+
+    def toggle_focus_mode(self):
+        self._focus_mode = not self._focus_mode
+        self.navigationInterface.setVisible(not self._focus_mode)
+        msg = "已进入极简专注模式，按 Ctrl+S 恢复侧边导航" if self._focus_mode else "已恢复侧边导航栏"
+        InfoBar.info("界面模式", msg, parent=self, position=InfoBarPosition.TOP_RIGHT, duration=2000)
+
+    def _on_palette_action(self, kind: str, payload: str):
+        if kind == "app":
+            parts = payload.split("|", 1)
+            pkg = parts[0]
+            name = parts[1] if len(parts) > 1 else pkg
+            self.launch_app_window({"pkg": pkg, "name": name})
+        elif kind == "url":
+            self.push_url_to_phone_action(payload)
+        elif kind == "action":
+            if payload == "launch_mirror":
+                self.launch_main_mirror()
+            elif payload == "launch_desktop":
+                self.launch_desktop_mode()
+            elif payload == "screenshot":
+                self.take_screenshot()
+            elif payload == "push_clipboard_url":
+                self.push_url_to_phone_action()
+            elif payload == "open_pair":
+                self.open_pair_dialog()
+            elif payload == "toggle_focus":
+                self.toggle_focus_mode()
+
+    def push_url_to_phone_action(self, explicit_url: Optional[str] = None):
+        if not self.selected_device:
+            InfoBar.warning("提示", "请先连接一台设备", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=2500)
+            return
+
+        candidate = (explicit_url or "").strip()
+        if not candidate:
+            box_txt = self.workspace_interface.input_text.text().strip()
+            if extract_safe_url(box_txt):
+                candidate = box_txt
+        if not candidate:
+            clip = QApplication.clipboard()
+            candidate = clip.text().strip() if clip else ""
+
+        safe_url = extract_safe_url(candidate)
+        if not safe_url:
+            InfoBar.warning("未检测到有效链接", "请先复制或输入以 http:// 或 https:// 开头的网址", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=2800)
+            return
+
+        dev_id = self.selected_device["id"]
+
+        def _done(ok_run: bool, res):
+            if ok_run and isinstance(res, tuple) and res[0]:
+                InfoBar.success("链接已送达手机", f"已在手机浏览器打开 {safe_url[:48]}", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=2800)
+            else:
+                msg = res[1] if (ok_run and isinstance(res, tuple)) else str(res)
+                InfoBar.error("打开链接失败", msg, parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3200)
+
+        self._run_async(lambda: push_url_to_phone(dev_id, safe_url), _done)
+
+    def on_remote_url_detected(self, url: str):
+        cfg = self.settings_interface.get_config()
+        if not cfg.get("url_handoff", True):
+            return
+        safe_url = extract_safe_url(url)
+        if not safe_url:
+            return
+        bar = InfoBar.info(
+            title="检测到手机复制链接",
+            content=safe_url[:64] + ("..." if len(safe_url) > 64 else ""),
+            parent=self,
+            position=InfoBarPosition.TOP_RIGHT,
+            duration=8000,
+            isClosable=True,
+        )
+        btn = QPushButton("浏览器打开", bar)
+        btn.setProperty("airlinkCta", "primary")
+        btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn.setFixedHeight(28)
+        btn.clicked.connect(lambda: (open_url_on_pc(safe_url), bar.close()))
+        bar.addWidget(btn)
+
+    def _on_otp_wiped(self):
+        if self._closing:
+            return
+        InfoBar.info("验证码已自动清除", "60 秒已到，剪贴板中的一次性验证码已安全清空", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=2500)
 
     # -------------------------------------------------------------
     # Device State Management
@@ -1077,6 +1314,27 @@ class FluentMainWindow(FluentWindow):
     def on_notification_received(self, notif_data: Dict):
         if not self.settings_interface.sw_notification.isChecked() or not getattr(self.notif_worker, "enabled", False):
             return
+
+        cfg = self.settings_interface.get_config()
+        if cfg.get("otp_auto_copy", True):
+            otp_code = notif_data.get("otp_code")
+            if otp_code:
+                if self.otp_guard.copy_otp(otp_code):
+                    InfoBar.success(
+                        title="验证码已自动复制",
+                        content=f"验证码 {otp_code} 已安全写入剪贴板，60 秒后自动清除",
+                        parent=self,
+                        position=InfoBarPosition.TOP_RIGHT,
+                        duration=5000,
+                    )
+            elif notif_data.get("otp_redacted"):
+                InfoBar.warning(
+                    title="敏感验证码通知已脱敏",
+                    content="Android 15+ 系统隐藏了该条验证码正文，请在手机屏幕查看",
+                    parent=self,
+                    position=InfoBarPosition.TOP_RIGHT,
+                    duration=4500,
+                )
 
         pkg = notif_data["pkg"]
         app_name = AdbEngine.get_app_name(pkg)
@@ -1294,10 +1552,12 @@ class FluentMainWindow(FluentWindow):
             turn_screen_off=turn_off,
             stay_awake=cfg["stay_awake"],
             audio=cfg["audio"],
+            audio_source="output",
             bitrate=cfg["bitrate"],
             max_fps=cfg["max_fps"],
             always_on_top=cfg["always_on_top"],
-            keyboard_mode=cfg.get("keyboard_mode", "uhid")
+            keyboard_mode=cfg.get("keyboard_mode", "uhid"),
+            borderless=cfg.get("borderless_mirror", True),
         )
         InfoBar.success("已启动", "主屏物理息屏协同已呈现 窗口内直接打字", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3500)
 
@@ -1335,10 +1595,12 @@ class FluentMainWindow(FluentWindow):
                     turn_screen_off=False,
                     stay_awake=cfg["stay_awake"],
                     audio=cfg["audio"],
+                    audio_source="output",
                     bitrate=cfg["bitrate"],
                     max_fps=cfg["max_fps"],
                     always_on_top=cfg["always_on_top"],
-                    keyboard_mode=cfg.get("keyboard_mode", "uhid")
+                    keyboard_mode=cfg.get("keyboard_mode", "uhid"),
+                    borderless=cfg.get("borderless_mirror", True),
                 )
                 InfoBar.success("已启动", "主屏横屏协同已开启", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3500)
             elif dlg.selected_pkg:
@@ -1350,13 +1612,15 @@ class FluentMainWindow(FluentWindow):
                     turn_screen_off=False,
                     stay_awake=cfg["stay_awake"],
                     audio=cfg["audio"],
+                    audio_source="output",
                     bitrate=cfg["bitrate"],
                     max_fps=cfg["max_fps"],
                     new_display=desktop_res,
                     target_app=dlg.selected_pkg,
                     app_name=dlg.selected_name,
                     always_on_top=cfg["always_on_top"],
-                    keyboard_mode=cfg.get("keyboard_mode", "uhid")
+                    keyboard_mode=cfg.get("keyboard_mode", "uhid"),
+                    borderless=cfg.get("borderless_mirror", True),
                 )
                 InfoBar.success("已启动", f"{dlg.selected_name} 平板大屏模式协同已开启", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3500)
 
@@ -1375,13 +1639,15 @@ class FluentMainWindow(FluentWindow):
             turn_screen_off=False,
             stay_awake=cfg["stay_awake"],
             audio=cfg["audio"],
+            audio_source="output",
             bitrate=cfg["bitrate"],
             max_fps=cfg["max_fps"],
             new_display=cfg["new_display"],
             target_app=app["pkg"],
             app_name=app["name"],
             always_on_top=cfg["always_on_top"],
-            keyboard_mode=cfg.get("keyboard_mode", "uhid")
+            keyboard_mode=cfg.get("keyboard_mode", "uhid"),
+            borderless=cfg.get("borderless_mirror", True),
         )
         InfoBar.success("已开窗", f"应用 {app['name']} 独立窗口已启动", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3000)
 
@@ -1453,6 +1719,11 @@ class FluentMainWindow(FluentWindow):
                         ]
 
                     msg = _MSG.from_address(addr)
+                    WM_HOTKEY = 0x0312
+                    if msg.message == WM_HOTKEY and msg.wParam == _HOTKEY_ID_PALETTE:
+                        QTimer.singleShot(0, self.open_command_palette)
+                        return True, 0
+
                     WM_POWERBROADCAST = 0x0218
                     PBT_APMRESUMESUSPEND = 0x0007
                     PBT_APMRESUMEAUTOMATIC = 0x0012
@@ -1485,6 +1756,9 @@ class FluentMainWindow(FluentWindow):
 
         self._closing = True
         try:
+            self._unregister_global_hotkey()
+            if hasattr(self, "otp_guard") and self.otp_guard:
+                self.otp_guard.cancel()
             default_daemon.close_all_connections()
             if hasattr(self, "tray_mgr") and self.tray_mgr:
                 self.tray_mgr.hide(destroy=True)

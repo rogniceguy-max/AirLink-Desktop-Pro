@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import QApplication
 
 from core.adb_protocol import default_adb
 from core.daemon_client import default_daemon
+from core.url_handoff import extract_safe_url, is_pure_url
 
 # Safe ceiling below ADB 4-hex-digit 65535-byte smart-socket packet limit
 _MAX_SHELL_CLIP_BYTES = 56000
@@ -27,6 +28,7 @@ class ClipboardSyncWorker(QObject):
     """
 
     clipboard_synced = Signal(str, str)
+    remote_url_detected = Signal(str)
     _remote_clipboard_arrived = Signal(str)
 
     def __init__(self, device_id: str = "", parent=None):
@@ -142,6 +144,10 @@ class ClipboardSyncWorker(QObject):
             self._suppress_until = time.monotonic() + 0.6
             clip.setText(text)
             self.clipboard_synced.emit("phone_to_pc", text[:30])
+            if is_pure_url(text):
+                safe_url = extract_safe_url(text)
+                if safe_url:
+                    self.remote_url_detected.emit(safe_url)
         except Exception:
             self._suppress_until = 0.0
 

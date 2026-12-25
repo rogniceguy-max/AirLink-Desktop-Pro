@@ -55,10 +55,11 @@ class BottomStatusBar(QFrame):
         self.setFixedHeight(28)
         self.setStyleSheet(
             "BottomStatusBar {"
-            "  background-color: rgba(255, 255, 255, 0.04);"
-            "  border-top: 1px solid rgba(255, 255, 255, 0.08);"
+            "  background-color: #0B0B0D;"
+            "  border-top: 1px solid rgba(255, 255, 255, 0.05);"
             "}"
         )
+        self.setVisible(False)
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(16, 0, 16, 0)
@@ -119,8 +120,10 @@ class BottomStatusBar(QFrame):
     def update_queue_summary(self, active: int, total: int):
         if active > 0:
             self.btn_transfer.setText(f"传输中 ({active}/{total})")
+            self.setVisible(True)
         else:
             self.btn_transfer.setText(f"传输队列 ({total})")
+            self.setVisible(False)
 
 
 class _TransferRowWidget(CardWidget):
@@ -189,7 +192,7 @@ class TransferQueueDrawer(QDialog):
 
         self.setWindowTitle("传输队列")
         self.resize(440, 360)
-        self.setStyleSheet("QDialog { background-color: #1c1e24; color: #f3f4f6; }")
+        self.setStyleSheet("QDialog { background-color: #141417; color: #f3f4f6; }")
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
@@ -274,7 +277,7 @@ class QuickTrayPopover(QFrame):
         self.setAcceptDrops(True)
         self.setStyleSheet(
             "QuickTrayPopover {"
-            "  background-color: #1f222a;"
+            "  background-color: #141417;"
             "  border: 1px solid rgba(255, 255, 255, 0.12);"
             "  border-radius: 12px;"
             "}"

@@ -58,12 +58,14 @@ from qfluentwidgets import (
     TitleLabel,
 )
 
+from PyQt6.QtGui import QLinearGradient
 from core.media_hub import MediaHub
+from ui.theme_tokens import ChipBar, TOKENS
 
 SUBTITLE_COLOR = "rgba(255, 255, 255, 0.58)"
-TILE_W = 128
-TILE_H = 148
-THUMB_SIZE = 112
+TILE_W = 136
+TILE_H = 136
+THUMB_SIZE = 128
 _PIXMAP_CACHE_MAX_BYTES = 32 * 1024 * 1024  # 32 MB HiDPI budget
 
 
@@ -206,29 +208,13 @@ class PhotoTileDelegate(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        rect: QRect = option.rect.adjusted(4, 4, -4, -4)
+        rect: QRect = option.rect.adjusted(3, 3, -3, -3)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
 
-        bg_path = QPainterPath()
-        bg_path.addRoundedRect(QRectF(rect), 10, 10)
-        if selected:
-            painter.fillPath(bg_path, QColor(96, 165, 250, 42))
-            painter.setPen(QPen(QColor(96, 165, 250, 180), 1.4))
-            painter.drawPath(bg_path)
-        elif hovered:
-            painter.fillPath(bg_path, QColor(255, 255, 255, 16))
-            painter.setPen(QPen(QColor(255, 255, 255, 36), 1.0))
-            painter.drawPath(bg_path)
-        else:
-            painter.fillPath(bg_path, QColor(255, 255, 255, 8))
-
-        thumb_x = rect.left() + (rect.width() - THUMB_SIZE) // 2
-        thumb_y = rect.top() + 5
-        thumb_rect = QRectF(thumb_x, thumb_y, THUMB_SIZE, THUMB_SIZE)
-
+        thumb_rect = QRectF(rect)
         clip_path = QPainterPath()
-        clip_path.addRoundedRect(thumb_rect, 8, 8)
+        clip_path.addRoundedRect(thumb_rect, 10, 10)
         painter.save()
         painter.setClipPath(clip_path)
 
@@ -236,23 +222,37 @@ class PhotoTileDelegate(QStyledItemDelegate):
         if pix is not None and not pix.isNull():
             painter.drawPixmap(thumb_rect.toRect(), pix)
         else:
-            painter.fillRect(thumb_rect, QColor(42, 46, 54))
-            painter.setPen(QColor(255, 255, 255, 90))
+            shimmer = QLinearGradient(thumb_rect.topLeft(), thumb_rect.bottomRight())
+            shimmer.setColorAt(0.0, QColor(22, 22, 26))
+            shimmer.setColorAt(0.5, QColor(32, 32, 38))
+            shimmer.setColorAt(1.0, QColor(22, 22, 26))
+            painter.fillRect(thumb_rect, shimmer)
+
+        if hovered or selected:
+            scrim_rect = QRectF(thumb_rect.left(), thumb_rect.bottom() - 38, thumb_rect.width(), 38)
+            scrim = QLinearGradient(scrim_rect.topLeft(), scrim_rect.bottomLeft())
+            scrim.setColorAt(0.0, QColor(11, 11, 13, 0))
+            scrim.setColorAt(1.0, QColor(11, 11, 13, 215))
+            painter.fillRect(scrim_rect, scrim)
+
+            name = index.data(Qt.ItemDataRole.DisplayRole) or ""
+            text_rect = QRect(int(thumb_rect.left()) + 7, int(thumb_rect.bottom()) - 22, int(thumb_rect.width()) - 14, 18)
             font = QFont()
             font.setPointSize(8)
             painter.setFont(font)
-            painter.drawText(thumb_rect, Qt.AlignmentFlag.AlignCenter, "加载中")
+            fm = QFontMetrics(font)
+            elided = fm.elidedText(name, Qt.TextElideMode.ElideMiddle, text_rect.width())
+            painter.setPen(QColor(242, 242, 245, 235))
+            painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided)
+
         painter.restore()
 
-        name = index.data(Qt.ItemDataRole.DisplayRole) or ""
-        text_rect = QRect(rect.left() + 6, int(thumb_rect.bottom()) + 4, rect.width() - 12, 18)
-        font = QFont()
-        font.setPointSize(8)
-        painter.setFont(font)
-        fm = QFontMetrics(font)
-        elided = fm.elidedText(name, Qt.TextElideMode.ElideMiddle, text_rect.width())
-        painter.setPen(QColor(235, 238, 245, 210))
-        painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, elided)
+        if selected:
+            painter.setPen(QPen(QColor(242, 242, 245, 220), 1.6))
+            painter.drawPath(clip_path)
+        elif hovered:
+            painter.setPen(QPen(QColor(255, 255, 255, 48), 1.0))
+            painter.drawPath(clip_path)
 
         painter.restore()
 
@@ -355,28 +355,35 @@ class VirtualPhotoGalleryInterface(QWidget):
         self.page_size = 36
         self.is_loading = False
         self._epoch = 0
+        self._raw_photo_names: List[str] = []
+        self._active_filter: str = "all"
         self.loader_thread: Optional[PhotoThumbBatchWorker] = None
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(28, 20, 28, 12)
+        root.setContentsMargins(24, 16, 24, 12)
         root.setSpacing(12)
 
-        header_row = QHBoxLayout()
-        title_box = QVBoxLayout()
-        title_box.setSpacing(2)
-        t_lbl = TitleLabel("手机相册", self)
-        t_lbl.setStyleSheet("font-size: 22px; font-weight: 600;")
-        s_lbl = CaptionLabel("虚拟化高速浏览 双击或按空格键快速预览 支持直接拖出到桌面或文件夹", self)
-        s_lbl.setStyleSheet(f"font-size: 12px; color: {SUBTITLE_COLOR};")
-        title_box.addWidget(t_lbl)
-        title_box.addWidget(s_lbl)
-        header_row.addLayout(title_box)
-        header_row.addStretch()
+        top_row = QHBoxLayout()
+        top_row.setSpacing(12)
 
-        self.btn_refresh = PushButton("刷新相册", self, FIF.SYNC)
+        self.chip_bar = ChipBar(
+            [("全部", "all"), ("相机", "camera"), ("截屏", "screenshot"), ("其他", "other")],
+            default_key="all",
+            parent=self,
+        )
+        self.chip_bar.chip_selected.connect(self._on_filter_changed)
+        top_row.addWidget(self.chip_bar)
+        top_row.addStretch()
+
+        self.lbl_status = CaptionLabel("等待索引...", self)
+        self.lbl_status.setStyleSheet(f"font-size: 11px; color: {TOKENS['text_muted']};")
+        top_row.addWidget(self.lbl_status)
+
+        self.btn_refresh = PushButton("刷新", self, FIF.SYNC)
+        self.btn_refresh.setFixedHeight(30)
         self.btn_refresh.clicked.connect(self.main_win.load_all_photos)
-        header_row.addWidget(self.btn_refresh)
-        root.addLayout(header_row)
+        top_row.addWidget(self.btn_refresh)
+        root.addLayout(top_row)
 
         self.model = PhotoGalleryModel(parent=self)
         self.delegate = PhotoTileDelegate(self)
@@ -386,11 +393,6 @@ class VirtualPhotoGalleryInterface(QWidget):
         self.list_view.photo_activated.connect(self.main_win.preview_photo)
         self.list_view.verticalScrollBar().valueChanged.connect(self._on_scroll_changed)
         root.addWidget(self.list_view, 1)
-
-        self.lbl_status = CaptionLabel("正在索引相册内容...", self)
-        self.lbl_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_status.setStyleSheet(f"font-size: 12px; color: {SUBTITLE_COLOR}; padding: 4px 0;")
-        root.addWidget(self.lbl_status)
 
     def _detach_loader(self):
         old = self.loader_thread
@@ -404,17 +406,42 @@ class VirtualPhotoGalleryInterface(QWidget):
             old.finished.connect(old.deleteLater)
             self.loader_thread = None
 
+    def _on_filter_changed(self, key: str):
+        if key == self._active_filter:
+            return
+        self._active_filter = key
+        self._apply_filter_and_index()
+
+    def _filter_names(self, names: List[str]) -> List[str]:
+        f = self._active_filter
+        if f == "all":
+            return list(names)
+        if f == "screenshot":
+            return [n for n in names if "screenshot" in n.lower() or "screen_" in n.lower()]
+        if f == "camera":
+            return [n for n in names if n.lower().startswith(("img_", "mvimg_", "pxl_", "dsc")) and "screenshot" not in n.lower()]
+        return [
+            n for n in names
+            if "screenshot" not in n.lower()
+            and not n.lower().startswith(("img_", "mvimg_", "pxl_", "dsc"))
+        ]
+
     def reset_and_index(self, photo_names: List[str]):
+        self._raw_photo_names = list(photo_names or [])
+        self._apply_filter_and_index()
+
+    def _apply_filter_and_index(self):
         self._epoch += 1
         self._detach_loader()
 
+        photo_names = self._filter_names(self._raw_photo_names)
         self.all_photo_names = photo_names
         self.loaded_up_to = 0
         self.is_loading = False
 
         if not photo_names:
             self.model.reset_items([])
-            self.lbl_status.setText("暂无相册记录 请先连接设备并点击右上角刷新")
+            self.lbl_status.setText("暂无匹配照片")
             return
 
         device_id = self.main_win.selected_device["id"] if self.main_win.selected_device else ""

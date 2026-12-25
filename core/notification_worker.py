@@ -8,6 +8,7 @@ from typing import Dict, Set
 from PyQt6.QtCore import QThread, pyqtSignal as Signal
 
 from core.adb_protocol import default_adb
+from core.otp_extractor import extract_otp, is_redacted_otp_notification
 
 from core.app_paths import get_settings_path
 
@@ -203,12 +204,16 @@ class NotificationWorker(QThread):
                     last_time = self.notified_history.get(content_hash, 0)
                     if now - last_time > 60:
                         self.notified_history[content_hash] = now
+                        otp_code = extract_otp(title, text, pkg)
+                        otp_redacted = is_redacted_otp_notification(title, text) if not otp_code else False
                         to_emit.append({
                             "pkg": pkg,
                             "title": title,
                             "text": text,
                             "key": key,
                             "time": time.strftime("%H:%M"),
+                            "otp_code": otp_code or "",
+                            "otp_redacted": otp_redacted,
                         })
 
             self.seen_keys = current_keys

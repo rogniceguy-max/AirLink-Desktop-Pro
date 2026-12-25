@@ -86,13 +86,14 @@ class SessionManager(QObject):
                 return s
         return None
 
-    def start_session(
-        self,
+    @staticmethod
+    def build_scrcpy_args(
         device_id: str,
         mode: str = "mirror",
         turn_screen_off: bool = True,
         stay_awake: bool = True,
         audio: bool = True,
+        audio_source: str = "output",
         bitrate: str = "16M",
         max_fps: int = 60,
         new_display: str = "720x1600/320",
@@ -100,14 +101,10 @@ class SessionManager(QObject):
         app_name: str = "",
         always_on_top: bool = True,
         fullscreen: bool = False,
+        borderless: bool = False,
+        no_vd_destroy_content: bool = True,
         keyboard_mode: str = "uhid",
-    ) -> Optional[str]:
-        existing = self.find_existing_session(device_id, mode, target_app)
-        if existing:
-            _focus_window_by_pid(existing["proc"].pid)
-            self.log_message.emit(f"[激活] 已前置已有窗口: {existing['title']}")
-            return existing["id"]
-
+    ):
         args = [SCRCPY_BIN]
         if device_id:
             args.extend(["-s", device_id])
@@ -122,7 +119,10 @@ class SessionManager(QObject):
         if stay_awake:
             args.append("--stay-awake")
 
-        if not audio:
+        if audio:
+            if audio_source in ("output", "playback", "mic"):
+                args.append(f"--audio-source={audio_source}")
+        else:
             args.append("--no-audio")
 
         if bitrate:
@@ -134,6 +134,8 @@ class SessionManager(QObject):
             args.append("--always-on-top")
         if fullscreen:
             args.append("--fullscreen")
+        if borderless and not fullscreen:
+            args.append("--window-borderless")
 
         args.append("--render-driver=direct3d11")
 
@@ -142,6 +144,8 @@ class SessionManager(QObject):
             args.append(f"--new-display={desktop_res}")
             args.append("--no-vd-system-decorations")
             args.append("--display-ime-policy=local")
+            if no_vd_destroy_content:
+                args.append("--no-vd-destroy-content")
             if target_app:
                 args.append(f"--start-app=+{target_app}")
             title = f"AirLink 电脑桌面/平板协同 [{device_id}]"
@@ -149,6 +153,8 @@ class SessionManager(QObject):
             args.append(f"--new-display={new_display}")
             args.append("--no-vd-system-decorations")
             args.append("--display-ime-policy=local")
+            if no_vd_destroy_content:
+                args.append("--no-vd-destroy-content")
             if target_app:
                 args.append(f"--start-app=+{target_app}")
             title = f"AirLink - {app_name or target_app or '副屏'}"
@@ -158,6 +164,51 @@ class SessionManager(QObject):
             title = f"AirLink 主屏协同 [{device_id}]"
 
         args.append(f"--window-title={title}")
+        return args, title
+
+    def start_session(
+        self,
+        device_id: str,
+        mode: str = "mirror",
+        turn_screen_off: bool = True,
+        stay_awake: bool = True,
+        audio: bool = True,
+        audio_source: str = "output",
+        bitrate: str = "16M",
+        max_fps: int = 60,
+        new_display: str = "720x1600/320",
+        target_app: str = "",
+        app_name: str = "",
+        always_on_top: bool = True,
+        fullscreen: bool = False,
+        borderless: bool = False,
+        no_vd_destroy_content: bool = True,
+        keyboard_mode: str = "uhid",
+    ) -> Optional[str]:
+        existing = self.find_existing_session(device_id, mode, target_app)
+        if existing:
+            _focus_window_by_pid(existing["proc"].pid)
+            self.log_message.emit(f"[激活] 已前置已有窗口: {existing['title']}")
+            return existing["id"]
+
+        args, title = self.build_scrcpy_args(
+            device_id=device_id,
+            mode=mode,
+            turn_screen_off=turn_screen_off,
+            stay_awake=stay_awake,
+            audio=audio,
+            audio_source=audio_source,
+            bitrate=bitrate,
+            max_fps=max_fps,
+            new_display=new_display,
+            target_app=target_app,
+            app_name=app_name,
+            always_on_top=always_on_top,
+            fullscreen=fullscreen,
+            borderless=borderless,
+            no_vd_destroy_content=no_vd_destroy_content,
+            keyboard_mode=keyboard_mode,
+        )
         session_id = f"session_{uuid.uuid4().hex[:8]}"
 
         try:

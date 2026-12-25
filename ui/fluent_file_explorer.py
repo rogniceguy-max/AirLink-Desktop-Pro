@@ -15,6 +15,7 @@ from qfluentwidgets import (
 )
 
 from core.file_manager import FileManager
+from ui.theme_tokens import ChipBar, TOKENS
 
 SUBTITLE_COLOR = "rgba(255, 255, 255, 0.6)"
 
@@ -63,7 +64,7 @@ class _FileOpWorker(QThread):
         self.done.emit(res)
 
 
-class FileExplorerWidget(CardWidget):
+class FileExplorerWidget(QWidget):
     """手机内部存储全量文件浏览器：异步目录加载、零逐行按钮开销、拖拽上传与快捷操作"""
 
     def __init__(self, main_win, parent=None):
@@ -79,7 +80,7 @@ class FileExplorerWidget(CardWidget):
         self.setAcceptDrops(True)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
 
         # Toolbar
@@ -105,77 +106,35 @@ class FileExplorerWidget(CardWidget):
 
         layout.addLayout(toolbar)
 
-        # Quick common directories shortcut row
-        shortcuts_row = QHBoxLayout()
-        shortcuts_row.setSpacing(8)
-        sc_lbl = CaptionLabel("常用目录速达:", self)
-        sc_lbl.setStyleSheet(f"color: {SUBTITLE_COLOR}; font-size: 11px;")
-        shortcuts_row.addWidget(sc_lbl)
+        self.dir_chips = ChipBar(
+            [
+                ("下载", "/sdcard/Download"),
+                ("相机", "/sdcard/DCIM/Camera"),
+                ("截屏", "/sdcard/DCIM/Screenshots"),
+                ("文档", "/sdcard/Documents"),
+                ("根目录", "/sdcard"),
+            ],
+            default_key="/sdcard/Download",
+            parent=self,
+        )
+        self.dir_chips.chip_selected.connect(self.navigate_to)
+        layout.addWidget(self.dir_chips)
 
-        quick_dirs = [
-            ("下载目录", "/sdcard/Download"),
-            ("相机相册", "/sdcard/DCIM/Camera"),
-            ("屏幕截图", "/sdcard/DCIM/Screenshots"),
-            ("文档目录", "/sdcard/Documents"),
-            ("内部存储根目录", "/sdcard"),
-        ]
-        for name, path in quick_dirs:
-            btn = PushButton(name, self)
-            btn.setFixedHeight(26)
-            btn.setStyleSheet("font-size: 11px; padding: 2px 8px;")
-            btn.clicked.connect(lambda _, p=path: self.navigate_to(p))
-            shortcuts_row.addWidget(btn)
-
-        shortcuts_row.addStretch()
-        layout.addLayout(shortcuts_row)
-
-        # Table Widget (纯轻量 Item 渲染，杜绝逐行 setCellWidget 造成数千 QObject 分配)
         self.table = QTableWidget(self)
-        self.table.setColumnCount(4)
-        self.table.setHorizontalHeaderLabels(["名称", "大小", "修改时间", "快捷操作"])
+        self.table.setObjectName("borderlessFileTable")
+        self.table.setColumnCount(3)
+        self.table.setHorizontalHeaderLabels(["名称", "大小", "修改时间"])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setShowGrid(False)
-        self.table.setStyleSheet("""
-            QTableWidget {
-                background: transparent;
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 8px;
-                color: #FFFFFF;
-                font-size: 12px;
-            }
-            QTableWidget::item {
-                padding: 6px;
-                border-bottom: 1px solid rgba(255, 255, 255, 0.04);
-            }
-            QTableWidget::item:selected {
-                background-color: rgba(255, 255, 255, 0.12);
-            }
-            QHeaderView::section {
-                background-color: rgba(255, 255, 255, 0.05);
-                color: rgba(255, 255, 255, 0.7);
-                padding: 6px;
-                font-weight: 600;
-                border: none;
-            }
-        """)
         self.table.cellDoubleClicked.connect(self.on_cell_double_clicked)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.open_context_menu)
         layout.addWidget(self.table, stretch=1)
-
-        # Drag hint label at bottom
-        self.lbl_hint = CaptionLabel(
-            "提示: 双击打开文件或进入目录，右键下载/安装/删除；直接拖入电脑文件即可后台上传至当前目录",
-            self,
-        )
-        self.lbl_hint.setStyleSheet(f"color: {SUBTITLE_COLOR}; font-size: 11px;")
-        layout.addWidget(self.lbl_hint)
 
         # 缓存常用图标避免千行重复构造
         self._icon_folder = FIF.FOLDER.icon(Theme.DARK)
@@ -284,12 +243,7 @@ class FileExplorerWidget(CardWidget):
                 date_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.table.setItem(row, 2, date_item)
 
-                # Column 3: Lightweight hint (no per-row QWidget/PushButton overhead)
-                hint_text = "双击进入 / 右键操作" if entry["is_dir"] else "双击打开 / 右键下载"
-                hint_item = QTableWidgetItem(hint_text)
-                hint_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                hint_item.setForeground(self._hint_color)
-                self.table.setItem(row, 3, hint_item)
+                # 3 列无边框布局（悬停高亮 + 双击/右键操作）
         finally:
             self.table.setUpdatesEnabled(True)
 
