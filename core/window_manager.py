@@ -165,9 +165,39 @@ class SessionManager(QObject):
             proc = subprocess.Popen(
                 args,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 creationflags=_CREATION_FLAGS,
             )
+
+            def _drain_stderr(p: subprocess.Popen, sid: str) -> None:
+                pipe = p.stderr
+                if pipe is None:
+                    return
+                try:
+                    for raw_line in pipe:
+                        line = raw_line.decode("utf-8", errors="ignore").strip()
+                        if not line:
+                            continue
+                        if "ERROR:" in line or "WARN:" in line or "FATAL" in line:
+                            _log.warning("scrcpy[%s]: %s", sid, line)
+                            if "ERROR:" in line or "FATAL" in line:
+                                self.log_message.emit(f"[scrcpy] {line}")
+                        else:
+                            _log.debug("scrcpy[%s]: %s", sid, line)
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
+
+            threading.Thread(
+                target=_drain_stderr,
+                args=(proc, session_id),
+                name=f"scrcpy-stderr-{session_id}",
+                daemon=True,
+            ).start()
 
             self.sessions[session_id] = {
                 "id": session_id,

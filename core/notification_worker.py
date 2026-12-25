@@ -9,8 +9,9 @@ from PyQt6.QtCore import QThread, pyqtSignal as Signal
 
 from core.adb_protocol import default_adb
 
-PROJECT_DIR = os.path.dirname(os.path.dirname(__file__))
-SETTINGS_FILE = os.path.join(PROJECT_DIR, "cache", "settings.json")
+from core.app_paths import get_settings_path
+
+SETTINGS_FILE = get_settings_path()
 
 FLAG_ONGOING_EVENT = 0x02
 FLAG_NO_CLEAR = 0x20
@@ -198,7 +199,7 @@ class NotificationWorker(QThread):
                 current_keys.add(key)
 
                 if self.initialized and key not in self.seen_keys:
-                    content_hash = f"{pkg}:{title}:{text}"
+                    content_hash = f"{key}|{title}|{text}"
                     last_time = self.notified_history.get(content_hash, 0)
                     if now - last_time > 60:
                         self.notified_history[content_hash] = now

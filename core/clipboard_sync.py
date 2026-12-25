@@ -157,18 +157,25 @@ class ClipboardSyncWorker(QObject):
         except Exception:
             pass
 
-    @staticmethod
-    def _is_sensitive_clipboard(mime) -> bool:
+    _SENSITIVE_MARKERS = (
+        "ExcludeClipboardContentFromMonitorProcessing",
+        "Clipboard Viewer Ignore",
+    )
+    _SENSITIVE_ZERO_FLAGS = (
+        "CanIncludeInClipboardHistory",
+        "CanUploadToCloudClipboard",
+    )
+
+    @classmethod
+    def _is_sensitive_clipboard(cls, mime) -> bool:
         """识别 1Password / Bitwarden / KeePassXC 等密码管理器隐私豁免标记，禁止明文密码同步至手机。"""
         try:
-            formats = set(mime.formats())
-            if (
-                "ExcludeClipboardContentFromMonitorProcessing" in formats
-                or "Clipboard Viewer Ignore" in formats
-            ):
-                return True
-            for fmt in ("CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"):
-                if fmt in formats:
+            raw_formats = list(mime.formats())
+            for fmt in raw_formats:
+                low = fmt.lower()
+                if any(m.lower() in low for m in cls._SENSITIVE_MARKERS):
+                    return True
+                if any(m.lower() in low for m in cls._SENSITIVE_ZERO_FLAGS):
                     raw = bytes(mime.data(fmt))
                     if raw and all(b == 0 for b in raw[:4]):
                         return True
@@ -183,6 +190,9 @@ class ClipboardSyncWorker(QObject):
         try:
             clip = QApplication.clipboard()
             if not clip:
+                return
+            mime = clip.mimeData()
+            if not mime or self._is_sensitive_clipboard(mime):
                 return
             text = clip.text()
             if not text or len(text) >= 100000:

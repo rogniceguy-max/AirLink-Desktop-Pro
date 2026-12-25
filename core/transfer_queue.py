@@ -112,8 +112,9 @@ class TransferQueueManager(QObject):
 
     def enqueue_download(self, device_id: str, remote_path: str, local_dest_dir: str) -> TransferTask:
         os.makedirs(local_dest_dir, exist_ok=True)
-        filename = os.path.basename(remote_path.rstrip("/"))
-        local_path = os.path.join(local_dest_dir, filename)
+        raw_name = os.path.basename(remote_path.rstrip("/")) or "download"
+        local_path = safe_unique_path(local_dest_dir, raw_name, overwrite=False)
+        filename = os.path.basename(local_path)
         task = TransferTask(
             task_id=uuid.uuid4().hex[:10],
             kind="download",
@@ -197,9 +198,13 @@ class TransferQueueManager(QObject):
         self._stop_event.set()
         with self._lock:
             active_tasks = [t for t in self._tasks.values() if t.status in ("queued", "running")]
-        for t in active_tasks:
-            t.cancel_event.set()
-            self._abort_socket(t.active_sock)
+            socks_to_abort = []
+            for t in active_tasks:
+                t.cancel_event.set()
+                if t.active_sock is not None:
+                    socks_to_abort.append(t.active_sock)
+        for sock in socks_to_abort:
+            self._abort_socket(sock)
         self._queue.put(None)
         if self._worker.is_alive():
             self._worker.join(timeout=2.0)

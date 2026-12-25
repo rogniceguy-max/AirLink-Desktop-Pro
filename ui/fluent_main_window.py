@@ -1435,29 +1435,35 @@ class FluentMainWindow(FluentWindow):
 
     def nativeEvent(self, eventType, message):
         # 监听 Windows 休眠唤醒事件 (WM_POWERBROADCAST)，主动重置半开 Socket 并刷新设备
-        if os.name == "nt" and eventType == b"windows_generic_MSG":
+        if os.name == "nt" and eventType == b"windows_generic_MSG" and message is not None:
             try:
-                import ctypes
-                from ctypes import wintypes
+                addr = int(message)
+                if addr != 0:
+                    import ctypes
+                    from ctypes import wintypes
 
-                class _MSG(ctypes.Structure):
-                    _fields_ = [
-                        ("hwnd", wintypes.HWND),
-                        ("message", wintypes.UINT),
-                        ("wParam", wintypes.WPARAM),
-                        ("lParam", wintypes.LPARAM),
-                        ("time", wintypes.DWORD),
-                        ("pt", wintypes.POINT),
-                    ]
+                    class _MSG(ctypes.Structure):
+                        _fields_ = [
+                            ("hwnd", wintypes.HWND),
+                            ("message", wintypes.UINT),
+                            ("wParam", wintypes.WPARAM),
+                            ("lParam", wintypes.LPARAM),
+                            ("time", wintypes.DWORD),
+                            ("pt", wintypes.POINT),
+                        ]
 
-                msg = _MSG.from_address(int(message))
-                WM_POWERBROADCAST = 0x0218
-                PBT_APMRESUMESUSPEND = 0x0007
-                PBT_APMRESUMEAUTOMATIC = 0x0012
-                if msg.message == WM_POWERBROADCAST and msg.wParam in (PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC):
-                    _log.info("System resume detected; resetting daemon sockets and refreshing devices")
-                    default_daemon.close_all_connections()
-                    QTimer.singleShot(800, self.manual_refresh_devices)
+                    msg = _MSG.from_address(addr)
+                    WM_POWERBROADCAST = 0x0218
+                    PBT_APMRESUMESUSPEND = 0x0007
+                    PBT_APMRESUMEAUTOMATIC = 0x0012
+                    if msg.message == WM_POWERBROADCAST and msg.wParam in (PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC):
+                        _log.info("System resume detected; resetting daemon sockets and refreshing devices")
+                        threading.Thread(
+                            target=default_daemon.close_all_connections,
+                            name="wake-reset-daemon",
+                            daemon=True,
+                        ).start()
+                        QTimer.singleShot(800, self.manual_refresh_devices)
             except Exception:
                 pass
         return super().nativeEvent(eventType, message)
@@ -1470,7 +1476,7 @@ class FluentMainWindow(FluentWindow):
             if not self._tray_hint_shown:
                 self._tray_hint_shown = True
                 self.tray_mgr.tray.showMessage(
-                    "AirLink Desktop Pro",
+                    APP_DISPLAY_NAME,
                     "已最小化至系统托盘并在后台保持连接，左键托盘图标可快速协同。",
                     self.tray_mgr.tray.MessageIcon.Information,
                     2500,
@@ -1496,12 +1502,22 @@ class FluentMainWindow(FluentWindow):
                 self.notif_worker.stop()
             if hasattr(self, "clip_worker") and self.clip_worker:
                 self.clip_worker.stop()
-            if hasattr(self, "app_loader_thread") and self.app_loader_thread and self.app_loader_thread.isRunning():
-                self.app_loader_thread.stop()
-                self.app_loader_thread.wait(1500)
-            if hasattr(self, "photo_indexer_thread") and self.photo_indexer_thread and self.photo_indexer_thread.isRunning():
-                self.photo_indexer_thread.stop()
-                self.photo_indexer_thread.wait(1500)
+            if hasattr(self, "app_loader_thread") and self.app_loader_thread:
+                try:
+                    self.app_loader_thread.apps_loaded.disconnect()
+                except Exception:
+                    pass
+                if self.app_loader_thread.isRunning():
+                    self.app_loader_thread.stop()
+                    self.app_loader_thread.wait(1500)
+            if hasattr(self, "photo_indexer_thread") and self.photo_indexer_thread:
+                try:
+                    self.photo_indexer_thread.photos_indexed.disconnect()
+                except Exception:
+                    pass
+                if self.photo_indexer_thread.isRunning():
+                    self.photo_indexer_thread.stop()
+                    self.photo_indexer_thread.wait(1500)
             for t in list(getattr(self, "_async_tasks", ())):
                 try:
                     t.finished_result.disconnect()

@@ -581,7 +581,11 @@ public final class AirLinkHelper {
                     if ((path == null || path.isEmpty()) && hasRelPath) {
                         String rel = cursor.getString(5);
                         if (rel != null && !rel.isEmpty()) {
-                            path = "/storage/emulated/0/" + rel.replaceFirst("^/+", "") + name;
+                            String normRel = rel.replaceFirst("^/+", "");
+                            if (!normRel.isEmpty() && !normRel.endsWith("/")) {
+                                normRel = normRel + "/";
+                            }
+                            path = "/storage/emulated/0/" + normRel + name;
                         }
                     }
                     JSONObject item = new JSONObject();

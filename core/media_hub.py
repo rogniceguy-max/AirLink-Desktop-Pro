@@ -78,12 +78,17 @@ class MediaHub:
 
     @classmethod
     def _maybe_prune_caches(cls) -> None:
-        now = time.monotonic()
-        if now - cls._last_prune_ts < 60.0:
+        if not _prune_lock.acquire(blocking=False):
             return
-        cls._last_prune_ts = now
-        _prune_cache_dir(THUMB_DIR, _THUMB_CACHE_MAX_BYTES)
-        _prune_cache_dir(PREVIEW_DIR, _PREVIEW_CACHE_MAX_BYTES)
+        try:
+            now = time.monotonic()
+            if now - cls._last_prune_ts < 60.0:
+                return
+            cls._last_prune_ts = now
+            _prune_cache_dir(THUMB_DIR, _THUMB_CACHE_MAX_BYTES)
+            _prune_cache_dir(PREVIEW_DIR, _PREVIEW_CACHE_MAX_BYTES)
+        finally:
+            _prune_lock.release()
 
     @classmethod
     def _cache_key(cls, device_id: str, remote_path: str, filename: str) -> str:
@@ -142,8 +147,9 @@ class MediaHub:
     def take_screenshot_to_desktop(cls, device_id: str) -> Tuple[bool, str]:
         desktop_dir = cls.get_desktop_dir()
         filename = f"ScreenCapture_{time.strftime('%Y%m%d_%H%M%S')}.png"
-        target_path = os.path.join(desktop_dir, filename)
-        tmp_path = target_path + ".tmp"
+        target_path = safe_unique_path(desktop_dir, filename, overwrite=False)
+        saved_name = os.path.basename(target_path)
+        tmp_path = f"{target_path}.{threading.get_ident()}.tmp"
 
         try:
             raw_png = default_adb.exec_out(device_id, "screencap -p", timeout=8.0)
@@ -151,7 +157,7 @@ class MediaHub:
                 with open(tmp_path, "wb") as f:
                     f.write(raw_png)
                 os.replace(tmp_path, target_path)
-                return True, f"截图已保存至桌面: {filename}"
+                return True, f"截图已保存至桌面: {saved_name}"
             return False, "截图保存失败"
         except Exception as e:
             if os.path.exists(tmp_path):
@@ -346,13 +352,14 @@ class MediaHub:
     @classmethod
     def pull_photo_to_desktop(cls, device_id: str, remote_paths: List[str], filename: str) -> Tuple[bool, str]:
         desktop_dir = cls.get_desktop_dir()
-        target_path = os.path.join(desktop_dir, filename)
+        target_path = safe_unique_path(desktop_dir, filename, overwrite=False)
+        saved_name = os.path.basename(target_path)
 
         for rp in remote_paths:
             try:
                 written = default_adb.sync_recv(device_id, rp, target_path, timeout=20.0)
                 if written > 0 and os.path.exists(target_path):
-                    return True, f"照片已导出至桌面: {filename}"
+                    return True, f"照片已导出至桌面: {saved_name}"
             except Exception:
                 continue
 

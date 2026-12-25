@@ -1,7 +1,6 @@
 import hashlib
 import json
 import os
-import shlex
 import threading
 import re
 import zipfile
@@ -39,23 +38,24 @@ class IconExtractor:
 
     @classmethod
     def _load_meta(cls):
-        if cls._meta_loaded:
-            return
-        if os.path.exists(META_PATH):
-            try:
-                with open(META_PATH, "r", encoding="utf-8") as f:
-                    cls._apps_meta = json.load(f)
-            except Exception:
-                cls._apps_meta = {}
-        cls._meta_loaded = True
+        with cls._meta_lock:
+            if cls._meta_loaded:
+                return
+            if os.path.exists(META_PATH):
+                try:
+                    with open(META_PATH, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                        cls._apps_meta = data if isinstance(data, dict) else {}
+                except Exception:
+                    cls._apps_meta = {}
+            cls._meta_loaded = True
 
     @classmethod
     def _save_meta(cls):
-        tmp = META_PATH + ".tmp"
+        with cls._meta_lock:
+            snapshot = {k: dict(v) if isinstance(v, dict) else v for k, v in cls._apps_meta.items()}
         try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(cls._apps_meta, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, META_PATH)
+            atomic_write_json(META_PATH, snapshot)
         except Exception:
             pass
 
@@ -156,8 +156,10 @@ class IconExtractor:
     @classmethod
     def get_app_name(cls, pkg_name: str) -> str:
         cls._load_meta()
-        if pkg_name in cls._apps_meta:
-            return cls._apps_meta[pkg_name].get("name", pkg_name.split(".")[-1].capitalize())
+        with cls._meta_lock:
+            entry = cls._apps_meta.get(pkg_name)
+        if isinstance(entry, dict):
+            return entry.get("name", pkg_name.split(".")[-1].capitalize())
         return pkg_name.split(".")[-1].capitalize()
 
     @classmethod
@@ -246,16 +248,17 @@ class IconExtractor:
             vc = app.get("version_code")
             target_vcs[pkg] = vc
 
-            prev = cls._apps_meta.get(pkg, {})
-            prev_icon_vc = prev.get("icon_version_code")
-            icon_stale = vc is not None and prev_icon_vc != vc
+            with cls._meta_lock:
+                prev = cls._apps_meta.get(pkg, {})
+                prev_icon_vc = prev.get("icon_version_code")
+                icon_stale = vc is not None and prev_icon_vc != vc
 
-            cls._apps_meta[pkg] = {
-                "name": name,
-                "is_system": False,
-                "version_code": vc,
-                "icon_version_code": prev_icon_vc,
-            }
+                cls._apps_meta[pkg] = {
+                    "name": name,
+                    "is_system": False,
+                    "version_code": vc,
+                    "icon_version_code": prev_icon_vc,
+                }
 
             if force_refresh or icon_stale or not cls._find_cached_icon_path(pkg):
                 missing_icons.append(pkg)
@@ -275,8 +278,9 @@ class IconExtractor:
                     os.replace(tmp_path, out_path)
                     cls._icon_cache.pop(pkg, None)
                     # Commit icon_version_code ONLY after icon bytes are safely written
-                    if pkg in cls._apps_meta:
-                        cls._apps_meta[pkg]["icon_version_code"] = target_vcs.get(pkg)
+                    with cls._meta_lock:
+                        if pkg in cls._apps_meta:
+                            cls._apps_meta[pkg]["icon_version_code"] = target_vcs.get(pkg)
                 except OSError:
                     pass
 
@@ -348,13 +352,14 @@ class IconExtractor:
                                 pkg = parts[3].strip()
                                 label = ":".join(parts[5:]).strip()
                                 if cls._is_safe_pkg(pkg):
-                                    prev_icon_vc = cls._apps_meta.get(pkg, {}).get("icon_version_code")
-                                    cls._apps_meta[pkg] = {
-                                        "name": label or pkg.split(".")[-1].capitalize(),
-                                        "is_system": is_sys,
-                                        "version_code": pkg_versions.get(pkg),
-                                        "icon_version_code": prev_icon_vc,
-                                    }
+                                    with cls._meta_lock:
+                                        prev_icon_vc = cls._apps_meta.get(pkg, {}).get("icon_version_code")
+                                        cls._apps_meta[pkg] = {
+                                            "name": label or pkg.split(".")[-1].capitalize(),
+                                            "is_system": is_sys,
+                                            "version_code": pkg_versions.get(pkg),
+                                            "icon_version_code": prev_icon_vc,
+                                        }
 
                 if missing_icons or force_refresh:
                     default_adb.shell(
@@ -369,8 +374,10 @@ class IconExtractor:
                             cls._safe_extract_zip(local_zip)
                             for p in missing_icons:
                                 cls._icon_cache.pop(p, None)
-                                if cls._find_cached_icon_path(p) and p in cls._apps_meta:
-                                    cls._apps_meta[p]["icon_version_code"] = pkg_versions.get(p)
+                                if cls._find_cached_icon_path(p):
+                                    with cls._meta_lock:
+                                        if p in cls._apps_meta:
+                                            cls._apps_meta[p]["icon_version_code"] = pkg_versions.get(p)
                     finally:
                         if os.path.exists(local_zip):
                             try:

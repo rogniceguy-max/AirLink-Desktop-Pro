@@ -41,10 +41,10 @@ def _acquire_win32_mutex(name: str):
     if sys.platform != "win32":
         return None, True
     try:
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         handle = kernel32.CreateMutexW(None, False, name)
         ERROR_ALREADY_EXISTS = 183
-        if handle and kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+        if handle and ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
             kernel32.CloseHandle(handle)
             return None, False
         return handle, True
