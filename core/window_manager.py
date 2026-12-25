@@ -1,6 +1,10 @@
 import ctypes
 import os
 import subprocess
+import threading
+from core.app_paths import get_logger
+
+_log = get_logger("window_manager")
 import sys
 import time
 import uuid

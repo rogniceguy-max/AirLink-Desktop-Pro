@@ -6,11 +6,14 @@ from typing import Dict, List, Optional, Tuple
 from core.adb_protocol import default_adb
 from core.daemon_client import default_daemon
 
-THUMB_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "cache", "thumbnails")
-os.makedirs(THUMB_DIR, exist_ok=True)
+import threading
+from core.app_paths import get_thumb_dir, get_preview_dir, safe_unique_path, get_logger
 
-PREVIEW_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "cache", "preview")
-os.makedirs(PREVIEW_DIR, exist_ok=True)
+_log = get_logger("media_hub")
+_prune_lock = threading.Lock()
+
+THUMB_DIR = get_thumb_dir()
+PREVIEW_DIR = get_preview_dir()
 
 _THUMB_CACHE_MAX_BYTES = 100 * 1024 * 1024    # 100 MB
 _PREVIEW_CACHE_MAX_BYTES = 250 * 1024 * 1024  # 250 MB

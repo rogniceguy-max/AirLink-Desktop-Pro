@@ -405,12 +405,13 @@ class AirLinkTrayManager:
             self.popover.activateWindow()
 
     def update_device(self, device: Optional[Dict]):
-        self.popover.refresh_device(device)
+        if self.popover is not None:
+            self.popover.refresh_device(device)
         if self.tray:
             if device and device.get("state") == "device":
                 self.tray.setToolTip(f"AirLink Pro - {device.get('brand', '')} {device.get('model', '')}")
             else:
-                self.tray.setToolTip("AirLink Desktop Pro (未连接)")
+                self.tray.setToolTip("AirLink Pro (未连接)")
 
     def hide(self, destroy: bool = False):
         if self.popover is not None:
@@ -418,5 +419,6 @@ class AirLinkTrayManager:
             if destroy:
                 self.popover.close()
                 self.popover.deleteLater()
+                self.popover = None
         if self.tray:
             self.tray.hide()

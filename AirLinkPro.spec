@@ -1,7 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('bin', 'bin'), ('cache', 'cache')]
+# 仅打包运行时二进制与静态资源，严禁将本地 cache/ 或用户 settings.json 打入安装包
+datas = [('bin', 'bin')]
 binaries = []
 hiddenimports = []
 tmp_ret = collect_all('qfluentwidgets')
@@ -37,7 +38,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -51,7 +52,7 @@ coll = COLLECT(
     a.binaries,
     a.datas,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     name='AirLinkPro',
 )

@@ -67,28 +67,40 @@ impl AdbClient {
         }
     }
 
-    fn resolve_addr(&self) -> Result<SocketAddr, AdbError> {
+    fn resolve_addrs(&self) -> Result<Vec<SocketAddr>, AdbError> {
         let raw = format!("{}:{}", self.host, self.port);
         if let Ok(addr) = raw.parse::<SocketAddr>() {
-            return Ok(addr);
+            return Ok(vec![addr]);
         }
-        raw.to_socket_addrs()?
-            .next()
-            .ok_or_else(|| AdbError::Protocol(format!("could not resolve address: {raw}")))
+        let addrs: Vec<SocketAddr> = raw.to_socket_addrs()?.collect();
+        if addrs.is_empty() {
+            return Err(AdbError::Protocol(format!("could not resolve address: {raw}")));
+        }
+        Ok(addrs)
     }
 
     fn connect_stream(&self, timeout: Duration) -> Result<TcpStream, AdbError> {
-        let addr = self.resolve_addr()?;
+        let addrs = self.resolve_addrs()?;
         let effective = if timeout.is_zero() {
             Duration::from_secs(4)
         } else {
             timeout
         };
-        let stream = TcpStream::connect_timeout(&addr, effective)?;
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(effective))?;
-        stream.set_write_timeout(Some(effective))?;
-        Ok(stream)
+        let mut last_err: Option<io::Error> = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, effective) {
+                Ok(stream) => {
+                    stream.set_nodelay(true)?;
+                    stream.set_read_timeout(Some(effective))?;
+                    stream.set_write_timeout(Some(effective))?;
+                    return Ok(stream);
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(AdbError::Io(last_err.unwrap_or_else(|| {
+            io::Error::new(io::ErrorKind::AddrNotAvailable, "no reachable ADB address")
+        })))
     }
 
     pub fn host_command(&self, cmd: &str, timeout: Duration) -> Result<String, AdbError> {

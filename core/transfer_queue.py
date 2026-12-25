@@ -24,6 +24,7 @@ from typing import Dict, List, Optional
 from PyQt6.QtCore import QObject, pyqtSignal as Signal
 
 from core.adb_protocol import default_adb
+from core.app_paths import safe_unique_path
 from core.adb_worker import AdbEngine
 
 

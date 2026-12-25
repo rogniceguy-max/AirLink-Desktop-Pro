@@ -98,9 +98,9 @@ class AdbClient:
     def _ensure_server(self) -> None:
         with self._start_lock:
             now = time.monotonic()
-            if now - self._last_start_attempt < 3.0:
+            if now - type(self)._last_start_attempt < 3.0:
                 return
-            self._last_start_attempt = now
+            type(self)._last_start_attempt = now
             try:
                 subprocess.run(
                     [ADB_BIN, "start-server"],
@@ -208,17 +208,35 @@ class AdbClient:
     def open_localabstract(self, serial: str, socket_name: str, timeout: float = 5.0) -> socket.socket:
         return self.open_service(serial, f"localabstract:{socket_name}", timeout=timeout)
 
-    def exec_out(self, serial: str, cmd: str, timeout: float = 10.0) -> bytes:
+    def _read_stream_bounded(self, sock: socket.socket, timeout: float, max_bytes: int) -> bytes:
+        deadline = time.monotonic() + max(0.5, timeout)
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("ADB stream read exceeded total deadline")
+            sock.settimeout(remaining)
+            data = sock.recv(65536)
+            if not data:
+                break
+            total += len(data)
+            if total > max_bytes:
+                raise AdbProtocolError(f"ADB stream exceeded max_bytes ({max_bytes})")
+            chunks.append(data)
+        return b"".join(chunks)
+
+    def exec_out(
+        self,
+        serial: str,
+        cmd: str,
+        timeout: float = 10.0,
+        max_bytes: int = 32 * 1024 * 1024,
+    ) -> bytes:
         """Raw binary stdout via `exec:<cmd>` (equivalent to `adb exec-out`, no CRLF mangling)."""
         sock = self.open_service(serial, f"exec:{cmd}", timeout=timeout)
         try:
-            chunks: List[bytes] = []
-            while True:
-                data = sock.recv(65536)
-                if not data:
-                    break
-                chunks.append(data)
-            return b"".join(chunks)
+            return self._read_stream_bounded(sock, timeout=timeout, max_bytes=max_bytes)
         finally:
             sock.close()
 
@@ -228,6 +246,7 @@ class AdbClient:
         cmd: str,
         timeout: float = 10.0,
         stdin_data: Optional[bytes] = None,
+        max_bytes: int = 16 * 1024 * 1024,
     ) -> bytes:
         sock = self._open_transport(serial, timeout=timeout)
         try:
@@ -239,13 +258,7 @@ class AdbClient:
                     sock.shutdown(socket.SHUT_WR)
                 except OSError:
                     pass
-            chunks: List[bytes] = []
-            while True:
-                data = sock.recv(65536)
-                if not data:
-                    break
-                chunks.append(data)
-            return b"".join(chunks)
+            return self._read_stream_bounded(sock, timeout=timeout, max_bytes=max_bytes)
         finally:
             sock.close()
 
@@ -372,6 +385,8 @@ class AdbClient:
                         raise InterruptedError("cancelled")
                     tag, size = struct.unpack("<4sI", _recv_exact(sock, 8))
                     if tag == b"DATA":
+                        if size > _SYNC_DATA_MAX:
+                            raise AdbProtocolError(f"sync DATA chunk exceeds 64 KiB ({size})")
                         data = _recv_exact(sock, size)
                         f.write(data)
                         total_written += size
@@ -384,6 +399,10 @@ class AdbClient:
                         raise AdbProtocolError(f"sync RECV failed: {msg}")
                     else:
                         raise AdbProtocolError(f"Unexpected sync RECV tag: {tag!r}")
+            if expected_size > 0 and total_written < expected_size and expected_size < 0xFFFFFFFF:
+                raise AdbProtocolError(
+                    f"Truncated sync RECV: expected {expected_size} bytes, got {total_written}"
+                )
             os.replace(tmp_path, local_path)
             return total_written, max(expected_size, total_written)
         except Exception:

@@ -13,6 +13,7 @@ import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.drawable.Drawable;
+import android.net.Credentials;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.net.Uri;
@@ -44,6 +45,8 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * AirLink Persistent On-Device `app_process` Helper Daemon (Performance-Hardened).
@@ -69,6 +72,10 @@ public final class AirLinkHelper {
     private static final int CMD_CLIP_SET = 0x07;
     private static final int CMD_CLIP_SUBSCRIBE = 0x08;
     private static final int CMD_LOAD_THUMBS_BATCH = 0x09;
+    private static final int CMD_SHUTDOWN = 0x0F;
+
+    private static final String PROTOCOL_VERSION = "v2";
+    private static final long IDLE_TIMEOUT_MS = 15L * 60L * 1000L;
 
     private static final int STATUS_OK = 0x00;
     private static final int STATUS_ERR = 0x01;
@@ -86,12 +93,23 @@ public final class AirLinkHelper {
     private static Context sShellContext;
     private static Handler sMainHandler;
     private static ClipboardManager sClipboardManager;
-    private static final AtomicBoolean sSuppressClipEcho = new AtomicBoolean(false);
+    private static volatile String sDexTag = "dev";
+    private static volatile int sLastWrittenClipHash = 0;
+    private static final AtomicLong sSuppressClipUntilMs = new AtomicLong(0L);
+    private static final AtomicLong sLastActivityMs = new AtomicLong(System.currentTimeMillis());
+    private static final AtomicInteger sActiveClients = new AtomicInteger(0);
     private static final CopyOnWriteArrayList<ClipSubscriber> sClipSubscribers = new CopyOnWriteArrayList<>();
     private static final ExecutorService sClipBroadcastPool = Executors.newSingleThreadExecutor();
 
     public static void main(String[] args) {
         int exitCode = 0;
+        if (args != null) {
+            for (String a : args) {
+                if (a != null && a.startsWith("--tag=")) {
+                    sDexTag = a.substring("--tag=".length());
+                }
+            }
+        }
         try {
             Looper.prepareMainLooper();
             sMainHandler = new Handler(Looper.getMainLooper());
@@ -101,6 +119,10 @@ public final class AirLinkHelper {
             Thread serverThread = new Thread(AirLinkHelper::runServerLoop, "airlink-daemon-accept");
             serverThread.setDaemon(true);
             serverThread.start();
+
+            Thread watchdog = new Thread(AirLinkHelper::runIdleWatchdog, "airlink-idle-watchdog");
+            watchdog.setDaemon(true);
+            watchdog.start();
 
             Looper.loop();
         } catch (Throwable t) {
@@ -158,11 +180,13 @@ public final class AirLinkHelper {
             patchClipboardContext(cm, sShellContext);
             sClipboardManager = cm;
             cm.addPrimaryClipChangedListener(() -> {
-                if (sSuppressClipEcho.compareAndSet(true, false)) {
+                final String text = readClipboardText();
+                if (text == null || text.isEmpty()) return;
+                long now = System.currentTimeMillis();
+                if (now <= sSuppressClipUntilMs.get() && text.hashCode() == sLastWrittenClipHash) {
                     return;
                 }
-                final String text = readClipboardText();
-                if (text == null || text.isEmpty() || sClipSubscribers.isEmpty()) return;
+                if (sClipSubscribers.isEmpty()) return;
                 final byte[] payload = text.getBytes(StandardCharsets.UTF_8);
                 // Dispatch off the main Looper thread so slow subscribers never stall writeClipboardText
                 sClipBroadcastPool.execute(() -> {
@@ -213,11 +237,12 @@ public final class AirLinkHelper {
         final AtomicBoolean ok = new AtomicBoolean(false);
         sMainHandler.post(() -> {
             try {
-                sSuppressClipEcho.set(true);
+                sLastWrittenClipHash = text.hashCode();
+                sSuppressClipUntilMs.set(System.currentTimeMillis() + 800L);
                 sClipboardManager.setPrimaryClip(ClipData.newPlainText("AirLink", text));
                 ok.set(true);
             } catch (Throwable t) {
-                sSuppressClipEcho.set(false);
+                sSuppressClipUntilMs.set(0L);
             } finally {
                 synchronized (done) {
                     done.set(true);
@@ -236,20 +261,62 @@ public final class AirLinkHelper {
         return ok.get();
     }
 
+    private static void runIdleWatchdog() {
+        while (true) {
+            try {
+                Thread.sleep(60_000L);
+            } catch (InterruptedException ignored) {
+                return;
+            }
+            if (sActiveClients.get() <= 0 && sClipSubscribers.isEmpty()) {
+                long idleMs = System.currentTimeMillis() - sLastActivityMs.get();
+                if (idleMs >= IDLE_TIMEOUT_MS) {
+                    System.exit(0);
+                }
+            }
+        }
+    }
+
+    private static boolean isAuthorizedPeer(LocalSocket client) {
+        try {
+            Credentials creds = client.getPeerCredentials();
+            if (creds == null) return false;
+            int uid = creds.getUid();
+            // 仅允许 adb shell (UID 2000) 或 root (UID 0) 连入，阻断第三方 App 越权访问抽象套接字
+            return uid == 0 || uid == 2000;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     private static void runServerLoop() {
-        // Bounded RPC pool (4..8 threads) + separate subscriber threads
         ExecutorService rpcPool = new ThreadPoolExecutor(
                 4,
                 8,
                 30L,
                 TimeUnit.SECONDS,
                 new LinkedBlockingQueue<>(64),
-                new ThreadPoolExecutor.CallerRunsPolicy()
+                new ThreadPoolExecutor.AbortPolicy()
         );
         try (LocalServerSocket server = new LocalServerSocket(SOCKET_NAME)) {
             while (true) {
                 LocalSocket client = server.accept();
-                rpcPool.execute(() -> handleClient(client));
+                if (!isAuthorizedPeer(client)) {
+                    try {
+                        client.close();
+                    } catch (IOException ignored) {
+                    }
+                    continue;
+                }
+                sLastActivityMs.set(System.currentTimeMillis());
+                try {
+                    rpcPool.execute(() -> handleClient(client));
+                } catch (Throwable rejected) {
+                    try {
+                        client.close();
+                    } catch (IOException ignored) {
+                    }
+                }
             }
         } catch (IOException e) {
             e.printStackTrace(System.err);
@@ -259,11 +326,12 @@ public final class AirLinkHelper {
     }
 
     private static void handleClient(LocalSocket client) {
-        try (LocalSocket sock = client) {
-            DataInputStream in = new DataInputStream(sock.getInputStream());
-            DataOutputStream out = new DataOutputStream(sock.getOutputStream());
+        sActiveClients.incrementAndGet();
+        boolean handoffToSubscriber = false;
+        try {
+            DataInputStream in = new DataInputStream(client.getInputStream());
+            DataOutputStream out = new DataOutputStream(client.getOutputStream());
 
-            // Persistent multi-frame loop: reuse the same LocalSocket across sequential RPCs
             while (true) {
                 final int cmd;
                 final int len;
@@ -273,6 +341,7 @@ public final class AirLinkHelper {
                 } catch (EOFException eof) {
                     break;
                 }
+                sLastActivityMs.set(System.currentTimeMillis());
 
                 if (len < 0 || len > MAX_FRAME_BYTES) {
                     writeFrame(out, STATUS_ERR, "FRAME_TOO_LARGE".getBytes(StandardCharsets.UTF_8));
@@ -283,52 +352,85 @@ public final class AirLinkHelper {
                     in.readFully(payload);
                 }
 
-                switch (cmd) {
-                    case CMD_PING:
-                        writeFrame(out, STATUS_OK, "PONG".getBytes(StandardCharsets.UTF_8));
-                        break;
-                    case CMD_LIST_APPS:
-                        writeFrame(out, STATUS_OK, handleListApps());
-                        break;
-                    case CMD_EXTRACT_ICONS:
-                        writeFrame(out, STATUS_OK, handleExtractIcons(payload));
-                        break;
-                    case CMD_LIST_PHOTOS:
-                        writeFrame(out, STATUS_OK, handleListPhotos(payload));
-                        break;
-                    case CMD_LOAD_THUMB:
-                        writeFrame(out, STATUS_OK, handleLoadThumb(payload));
-                        break;
-                    case CMD_LOAD_THUMBS_BATCH:
-                        writeFrame(out, STATUS_OK, handleLoadThumbsBatch(payload));
-                        break;
-                    case CMD_CLIP_GET:
-                        writeFrame(out, STATUS_OK, readClipboardText().getBytes(StandardCharsets.UTF_8));
-                        break;
-                    case CMD_CLIP_SET: {
-                        String text = new String(payload, StandardCharsets.UTF_8);
-                        boolean ok = writeClipboardText(text);
-                        writeFrame(out, ok ? STATUS_OK : STATUS_ERR, new byte[0]);
-                        break;
-                    }
-                    case CMD_CLIP_SUBSCRIBE: {
-                        ClipSubscriber sub = new ClipSubscriber(sock, out);
-                        sClipSubscribers.add(sub);
-                        try {
-                            while (in.read() != -1) {
-                                // wait until client disconnects
-                            }
-                        } finally {
-                            sClipSubscribers.remove(sub);
+                if (cmd == CMD_CLIP_SUBSCRIBE) {
+                    // 转移至独立守护线程，彻底释放 rpcPool 工作线程
+                    handoffToSubscriber = true;
+                    Thread subThread = new Thread(() -> runClipboardSubscriber(client, in, out), "airlink-clip-sub");
+                    subThread.setDaemon(true);
+                    subThread.start();
+                    return;
+                }
+
+                if (cmd == CMD_SHUTDOWN) {
+                    writeFrame(out, STATUS_OK, "BYE".getBytes(StandardCharsets.UTF_8));
+                    System.exit(0);
+                    return;
+                }
+
+                try {
+                    switch (cmd) {
+                        case CMD_PING:
+                            writeFrame(out, STATUS_OK, (PROTOCOL_VERSION + ":" + sDexTag).getBytes(StandardCharsets.UTF_8));
+                            break;
+                        case CMD_LIST_APPS:
+                            writeFrame(out, STATUS_OK, handleListApps());
+                            break;
+                        case CMD_EXTRACT_ICONS:
+                            writeFrame(out, STATUS_OK, handleExtractIcons(payload));
+                            break;
+                        case CMD_LIST_PHOTOS:
+                            writeFrame(out, STATUS_OK, handleListPhotos(payload));
+                            break;
+                        case CMD_LOAD_THUMB:
+                            writeFrame(out, STATUS_OK, handleLoadThumb(payload));
+                            break;
+                        case CMD_LOAD_THUMBS_BATCH:
+                            writeFrame(out, STATUS_OK, handleLoadThumbsBatch(payload));
+                            break;
+                        case CMD_CLIP_GET:
+                            writeFrame(out, STATUS_OK, readClipboardText().getBytes(StandardCharsets.UTF_8));
+                            break;
+                        case CMD_CLIP_SET: {
+                            String text = new String(payload, StandardCharsets.UTF_8);
+                            boolean ok = writeClipboardText(text);
+                            writeFrame(out, ok ? STATUS_OK : STATUS_ERR, new byte[0]);
+                            break;
                         }
-                        return;
+                        default:
+                            writeFrame(out, STATUS_ERR, "UNKNOWN_CMD".getBytes(StandardCharsets.UTF_8));
+                            break;
                     }
-                    default:
-                        writeFrame(out, STATUS_ERR, "UNKNOWN_CMD".getBytes(StandardCharsets.UTF_8));
-                        break;
+                } catch (Throwable cmdErr) {
+                    String errMsg = cmdErr.getMessage() != null ? cmdErr.getMessage() : cmdErr.getClass().getSimpleName();
+                    writeFrame(out, STATUS_ERR, errMsg.getBytes(StandardCharsets.UTF_8));
                 }
             }
         } catch (Throwable ignored) {
+        } finally {
+            sActiveClients.decrementAndGet();
+            if (!handoffToSubscriber) {
+                try {
+                    client.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+    }
+
+    private static void runClipboardSubscriber(LocalSocket sock, DataInputStream in, DataOutputStream out) {
+        ClipSubscriber sub = new ClipSubscriber(sock, out);
+        sClipSubscribers.add(sub);
+        try {
+            while (in.read() != -1) {
+                sLastActivityMs.set(System.currentTimeMillis());
+            }
+        } catch (IOException ignored) {
+        } finally {
+            sClipSubscribers.remove(sub);
+            try {
+                sock.close();
+            } catch (IOException ignored) {
+            }
         }
     }
 

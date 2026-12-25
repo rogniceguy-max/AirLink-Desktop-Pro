@@ -166,8 +166,10 @@ class PhotoPreviewDialog(QDialog):
 
     def export_to_desktop(self):
         from core.media_hub import MediaHub
+        from core.app_paths import safe_unique_path
         desktop_dir = MediaHub.get_desktop_dir()
-        target_path = os.path.join(desktop_dir, self.photo_name)
+        target_path = safe_unique_path(desktop_dir, self.photo_name, overwrite=False)
+        saved_name = os.path.basename(target_path)
 
         # 本地预览图本身即原图，直接零延迟本地拷贝，杜绝二次阻塞 ADB 拉取
         if self.photo_path and os.path.exists(self.photo_path):
@@ -175,7 +177,7 @@ class PhotoPreviewDialog(QDialog):
                 shutil.copy2(self.photo_path, target_path)
                 InfoBar.success(
                     "已导出",
-                    f"已保存至桌面: {self.photo_name}",
+                    f"已保存至桌面: {saved_name}",
                     parent=self,
                     position=InfoBarPosition.TOP_RIGHT,
                     duration=3000,

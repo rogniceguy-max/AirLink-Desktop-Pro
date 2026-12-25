@@ -73,6 +73,7 @@ class FileExplorerWidget(CardWidget):
         self.current_path = "/sdcard/Download"
         self.entries: List[Dict] = []
         self._list_epoch = 0
+        self._closing = False
         self._active_workers: set = set()
 
         self.setAcceptDrops(True)
@@ -193,8 +194,16 @@ class FileExplorerWidget(CardWidget):
         worker.finished.connect(_cleanup)
 
     def stop_workers(self):
+        self._closing = True
         self._list_epoch += 1
         for w in list(self._active_workers):
+            try:
+                if hasattr(w, "result_ready"):
+                    w.result_ready.disconnect()
+                if hasattr(w, "done"):
+                    w.done.disconnect()
+            except Exception:
+                pass
             if w.isRunning():
                 w.wait(1000)
 
@@ -238,7 +247,7 @@ class FileExplorerWidget(CardWidget):
         worker.start()
 
     def _on_list_ready(self, epoch: int, ok: bool, entries: List[Dict], err: str):
-        if epoch != self._list_epoch:
+        if self._closing or epoch != self._list_epoch:
             return
         if not ok:
             InfoBar.error("读取失败", err, parent=self.main_win, position=InfoBarPosition.TOP_RIGHT, duration=2500)
@@ -320,7 +329,12 @@ class FileExplorerWidget(CardWidget):
 
     def _run_op(self, fn: Callable[[], Any], on_done: Callable[[Any], None]):
         worker = _FileOpWorker(fn)
-        worker.done.connect(on_done)
+
+        def _guarded_done(res):
+            if not self._closing:
+                on_done(res)
+
+        worker.done.connect(_guarded_done)
         self._track_worker(worker)
         worker.start()
 
@@ -382,14 +396,15 @@ class FileExplorerWidget(CardWidget):
         if not self.device_id:
             return
         dev_id = self.device_id
-        cache_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "cache", "preview")
-        os.makedirs(cache_dir, exist_ok=True)
+        from core.app_paths import get_preview_dir, safe_join_under
+        cache_dir = get_preview_dir()
         fname = os.path.basename(remote_path)
+        local_target = safe_join_under(cache_dir, fname)
         InfoBar.info("正在准备打开", f"正在后台提取 {fname}...", parent=self.main_win, position=InfoBarPosition.TOP_RIGHT, duration=1800)
 
         def _do_pull():
-            ok, msg = FileManager.pull_file(dev_id, remote_path, cache_dir)
-            return (ok, msg, os.path.join(cache_dir, fname))
+            ok, msg = FileManager.pull_file(dev_id, remote_path, cache_dir, overwrite=True)
+            return (ok, msg, local_target)
 
         def _done(res):
             if isinstance(res, tuple) and len(res) == 3 and res[0]:

@@ -34,7 +34,13 @@ from ui.fluent_file_explorer import FileExplorerWidget
 from ui.fluent_tablet_dialog import TabletAppPickerDialog
 
 SUBTITLE_COLOR = "rgba(255, 255, 255, 0.6)"
-SETTINGS_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "cache", "settings.json")
+from core.app_paths import (
+    APP_AUMID, get_settings_path, get_icon_dir, atomic_write_json, get_logger
+)
+from core.daemon_client import default_daemon
+
+_log = get_logger("main_window")
+SETTINGS_FILE = get_settings_path()
 
 def create_page_header(title_text: str, subtitle_text: str, parent: QWidget) -> QVBoxLayout:
     """ 创建全界面统一规范的页面头部 严格无任何括号 """
@@ -404,14 +410,7 @@ class AppLoaderThread(QThread):
         apps = AdbEngine.get_installed_apps(self.device_id, force_refresh=self.force_refresh)
         if self._is_stopped:
             return
-        # 在后台异步线程中预热图标，主线程取用时 0 毫秒
-        for app in apps:
-            if self._is_stopped:
-                break
-            try:
-                IconExtractor.get_app_icon(self.device_id, app["pkg"])
-            except Exception:
-                pass
+        # 严禁在后台线程构造 QPixmap/QIcon；仅由 get_installed_apps 在后台完成磁盘图标提取，主线程再加载 QPixmap
         if not self._is_stopped:
             self.apps_loaded.emit(apps)
 
@@ -790,11 +789,11 @@ class SettingsInterface(ScrollArea):
         cfg = self.get_config()
         if hasattr(self.main_win, "notif_worker"):
             self.main_win.notif_worker.set_enabled(cfg.get("notifications", True))
+        cfg["schema_version"] = 1
         try:
-            with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, indent=2, ensure_ascii=False)
-        except Exception:
-            pass
+            atomic_write_json(SETTINGS_FILE, cfg)
+        except Exception as e:
+            _log.warning("Failed to save settings: %s", e)
 
     def load_config(self):
         if not os.path.exists(SETTINGS_FILE):
@@ -860,6 +859,11 @@ class FluentMainWindow(FluentWindow):
         self._loaded_device_id: Optional[str] = None
         self.app_loader_thread: Optional[AppLoaderThread] = None
         self.photo_indexer_thread: Optional[PhotoIndexerThread] = None
+        self._closing: bool = False
+        self._apps_epoch: int = 0
+        self._photos_epoch: int = 0
+        self._current_mdns_candidate: Optional[Dict] = None
+        self._preview_dialogs: List[PhotoPreviewDialog] = []
         self._async_tasks: set = set()
 
         self.setAcceptDrops(True)
@@ -905,6 +909,8 @@ class FluentMainWindow(FluentWindow):
         self._async_tasks.add(worker)
 
         def _handle(payload):
+            if self._closing:
+                return
             status, value = payload
             if on_done:
                 on_done(status == "ok", value)
@@ -975,10 +981,16 @@ class FluentMainWindow(FluentWindow):
     def on_devices_updated(self, devices: List[Dict]):
         self.devices = devices
 
+        prev_selected_id = self.selected_device["id"] if self.selected_device else None
         self.workspace_interface.combo_devices.blockSignals(True)
         self.workspace_interface.combo_devices.clear()
-        for d in devices:
+        restore_idx = 0
+        for idx_d, d in enumerate(devices):
             self.workspace_interface.combo_devices.addItem(f"{d['brand']} {d['model']}", d["id"])
+            if prev_selected_id and d["id"] == prev_selected_id:
+                restore_idx = idx_d
+        if devices:
+            self.workspace_interface.combo_devices.setCurrentIndex(restore_idx)
         self.workspace_interface.combo_devices.setVisible(len(devices) > 1)
         self.workspace_interface.combo_devices.blockSignals(False)
 
@@ -1038,15 +1050,17 @@ class FluentMainWindow(FluentWindow):
 
         if candidates:
             first = candidates[0]
+            self._current_mdns_candidate = first
             self.workspace_interface.lbl_mdns_info.setText(f"发现局域网无线调试设备: {first['ip']}:{first['port']} {first['name'][:16]}")
             self.workspace_interface.mdns_card.setVisible(True)
         else:
+            self._current_mdns_candidate = None
             self.workspace_interface.mdns_card.setVisible(False)
 
     def connect_discovered_mdns(self):
-        if not self.discovered_mdns_devices:
+        target = self._current_mdns_candidate or (self.discovered_mdns_devices[0] if self.discovered_mdns_devices else None)
+        if not target:
             return
-        target = self.discovered_mdns_devices[0]
         ip, port = target["ip"], target["port"]
         InfoBar.info("正在连接", f"正在直连 {ip}:{port}...", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=2000)
 
@@ -1068,7 +1082,7 @@ class FluentMainWindow(FluentWindow):
         app_name = AdbEngine.get_app_name(pkg)
         title = f"{app_name}" if app_name else "AirLink 手机通知"
         body = f"{notif_data['title']}: {notif_data['text']}" if notif_data["text"] else notif_data["title"]
-        icon_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "cache", "icons", f"{pkg}.png")
+        icon_path = IconExtractor.get_app_icon_path(pkg) or os.path.join(get_icon_dir(), f"{pkg}.png")
 
         # 后台线程触发系统原生 Toast，杜绝 win11toast COM 调用卡顿主线程；失败时回退至应用内 InfoBar
         def _send_toast():
@@ -1076,7 +1090,7 @@ class FluentMainWindow(FluentWindow):
             toast_args = {
                 "title": title,
                 "body": body,
-                "app_id": "AirLink Pro",
+                "app_id": APP_AUMID,
             }
             if os.path.exists(icon_path):
                 toast_args["icon"] = icon_path
@@ -1108,12 +1122,21 @@ class FluentMainWindow(FluentWindow):
     def open_pair_dialog(self):
         dlg = FluentPairDialog(self)
         if dlg.exec():
-            ok, msg = dlg.validate_and_pair()
-            if ok:
-                InfoBar.success("配对成功", msg, parent=self, position=InfoBarPosition.TOP_RIGHT, duration=4000)
-                self.manual_refresh_devices()
-            else:
-                InfoBar.error("配对失败", msg, parent=self, position=InfoBarPosition.TOP_RIGHT, duration=4000)
+            valid, params, err = dlg.get_pair_params()
+            if not valid or params is None:
+                InfoBar.error("配对失败", err, parent=self, position=InfoBarPosition.TOP_RIGHT, duration=4000)
+                return
+            InfoBar.info("正在配对", "正在后台执行无线调试配对并连接...", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=2500)
+
+            def _done(ok_run: bool, res):
+                if ok_run and isinstance(res, tuple) and res[0]:
+                    InfoBar.success("配对成功", res[1], parent=self, position=InfoBarPosition.TOP_RIGHT, duration=4000)
+                    self.manual_refresh_devices()
+                else:
+                    msg = res[1] if (ok_run and isinstance(res, tuple)) else str(res)
+                    InfoBar.error("配对失败", msg, parent=self, position=InfoBarPosition.TOP_RIGHT, duration=4000)
+
+            self._run_async(lambda: AdbEngine.pair_and_connect(*params), _done)
 
     def switch_to_wireless(self):
         if not self.selected_device:
@@ -1179,21 +1202,35 @@ class FluentMainWindow(FluentWindow):
             return
         dev_id = self.selected_device["id"]
 
+        self._photos_epoch += 1
+        epoch = self._photos_epoch
         if self.photo_indexer_thread and self.photo_indexer_thread.isRunning():
-            return
+            self.photo_indexer_thread.stop()
 
         self.photo_gallery_interface.lbl_status.setText("正在快速建立手机相册索引...")
         thread = PhotoIndexerThread(dev_id, None)
         self.photo_indexer_thread = thread
-        thread.photos_indexed.connect(self.on_photos_indexed)
+        thread.photos_indexed.connect(lambda names, ep=epoch: self.on_photos_indexed(names, ep))
         thread.finished.connect(thread.deleteLater)
         thread.start()
 
-    def on_photos_indexed(self, photo_names: List[str]):
+    def on_photos_indexed(self, photo_names: List[str], epoch: Optional[int] = None):
+        if self._closing or (epoch is not None and epoch != self._photos_epoch):
+            return
         self.photo_gallery_interface.reset_and_index(photo_names)
 
+    def _open_preview_dialog(self, local_path: str, name: str, dev_id: str, remote_paths: list):
+        if self._closing:
+            return
+        dlg = PhotoPreviewDialog(local_path, name, dev_id, remote_paths, self)
+        self._preview_dialogs.append(dlg)
+        dlg.destroyed.connect(lambda _obj=None, d=dlg: self._preview_dialogs.remove(d) if d in self._preview_dialogs else None)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
     def preview_photo(self, photo: Dict):
-        """即点即看：优先秒开本地缓存，否则后台异步拉取高清大图并弹出预览"""
+        """即点即看：优先秒开本地缓存，否则后台异步拉取高清大图并弹出非模态预览"""
         if not self.selected_device:
             return
         dev_id = self.selected_device["id"]
@@ -1202,8 +1239,7 @@ class FluentMainWindow(FluentWindow):
 
         cached = MediaHub.get_cached_preview_path(dev_id, remote_paths, name)
         if cached:
-            dlg = PhotoPreviewDialog(cached, name, dev_id, remote_paths, self)
-            dlg.exec()
+            self._open_preview_dialog(cached, name, dev_id, remote_paths)
             return
 
         InfoBar.info("正在加载原图", f"正在后台提取 {name}...", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=1800)
@@ -1212,8 +1248,7 @@ class FluentMainWindow(FluentWindow):
             if not ok_run or not local_path or not os.path.exists(local_path):
                 InfoBar.error("预览失败", "未能从手机提取该照片原图", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=2500)
                 return
-            dlg = PhotoPreviewDialog(local_path, name, dev_id, remote_paths, self)
-            dlg.exec()
+            self._open_preview_dialog(local_path, name, dev_id, remote_paths)
 
         self._run_async(lambda: MediaHub.pull_photo_for_preview(dev_id, remote_paths, name), _done)
 
@@ -1225,17 +1260,21 @@ class FluentMainWindow(FluentWindow):
             return
         dev_id = self.selected_device["id"]
 
+        self._apps_epoch += 1
+        epoch = self._apps_epoch
         if self.app_loader_thread and self.app_loader_thread.isRunning():
-            return
+            self.app_loader_thread.stop()
 
         self.app_hub_interface.show_loading()
         thread = AppLoaderThread(dev_id, force_refresh=force_refresh, parent=None)
         self.app_loader_thread = thread
-        thread.apps_loaded.connect(self.on_apps_loaded)
+        thread.apps_loaded.connect(lambda apps, ep=epoch: self.on_apps_loaded(apps, ep))
         thread.finished.connect(thread.deleteLater)
         thread.start()
 
-    def on_apps_loaded(self, apps: List[Dict]):
+    def on_apps_loaded(self, apps: List[Dict], epoch: Optional[int] = None):
+        if self._closing or (epoch is not None and epoch != self._apps_epoch):
+            return
         self.installed_apps = apps
         self.app_hub_interface.render_apps(apps)
 
@@ -1394,6 +1433,35 @@ class FluentMainWindow(FluentWindow):
         if queued > 0:
             InfoBar.info("已加入传输队列", f"正在后台向 {dest_dir} 推送 {queued} 个文件，可在底部状态栏查看进度", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3000)
 
+    def nativeEvent(self, eventType, message):
+        # 监听 Windows 休眠唤醒事件 (WM_POWERBROADCAST)，主动重置半开 Socket 并刷新设备
+        if os.name == "nt" and eventType == b"windows_generic_MSG":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                class _MSG(ctypes.Structure):
+                    _fields_ = [
+                        ("hwnd", wintypes.HWND),
+                        ("message", wintypes.UINT),
+                        ("wParam", wintypes.WPARAM),
+                        ("lParam", wintypes.LPARAM),
+                        ("time", wintypes.DWORD),
+                        ("pt", wintypes.POINT),
+                    ]
+
+                msg = _MSG.from_address(int(message))
+                WM_POWERBROADCAST = 0x0218
+                PBT_APMRESUMESUSPEND = 0x0007
+                PBT_APMRESUMEAUTOMATIC = 0x0012
+                if msg.message == WM_POWERBROADCAST and msg.wParam in (PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC):
+                    _log.info("System resume detected; resetting daemon sockets and refreshing devices")
+                    default_daemon.close_all_connections()
+                    QTimer.singleShot(800, self.manual_refresh_devices)
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)
+
     def closeEvent(self, event):
         # 默认最小化到系统托盘，仅在用户从托盘右键点击“退出”时彻底关闭
         if not self._force_quit and hasattr(self, "tray_mgr") and self.tray_mgr.tray and self.tray_mgr.tray.isVisible():
@@ -1409,7 +1477,9 @@ class FluentMainWindow(FluentWindow):
                 )
             return
 
+        self._closing = True
         try:
+            default_daemon.close_all_connections()
             if hasattr(self, "tray_mgr") and self.tray_mgr:
                 self.tray_mgr.hide(destroy=True)
             if hasattr(self, "session_mgr") and self.session_mgr:
@@ -1433,6 +1503,10 @@ class FluentMainWindow(FluentWindow):
                 self.photo_indexer_thread.stop()
                 self.photo_indexer_thread.wait(1500)
             for t in list(getattr(self, "_async_tasks", ())):
+                try:
+                    t.finished_result.disconnect()
+                except Exception:
+                    pass
                 if t.isRunning():
                     t.wait(1000)
         except Exception:

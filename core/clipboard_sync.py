@@ -157,6 +157,25 @@ class ClipboardSyncWorker(QObject):
         except Exception:
             pass
 
+    @staticmethod
+    def _is_sensitive_clipboard(mime) -> bool:
+        """识别 1Password / Bitwarden / KeePassXC 等密码管理器隐私豁免标记，禁止明文密码同步至手机。"""
+        try:
+            formats = set(mime.formats())
+            if (
+                "ExcludeClipboardContentFromMonitorProcessing" in formats
+                or "Clipboard Viewer Ignore" in formats
+            ):
+                return True
+            for fmt in ("CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"):
+                if fmt in formats:
+                    raw = bytes(mime.data(fmt))
+                    if raw and all(b == 0 for b in raw[:4]):
+                        return True
+        except Exception:
+            pass
+        return False
+
     def on_clipboard_data_changed(self):
         if not self.enabled or not self.device_id or not self.running:
             return

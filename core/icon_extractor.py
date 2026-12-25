@@ -1,6 +1,8 @@
 import hashlib
 import json
 import os
+import shlex
+import threading
 import re
 import zipfile
 from typing import Any, Dict, List, Optional, Tuple
@@ -11,10 +13,10 @@ from core.adb_protocol import default_adb
 from core.daemon_client import default_daemon
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(__file__))
-CACHE_DIR = os.path.join(PROJECT_ROOT, "cache", "icons")
-os.makedirs(CACHE_DIR, exist_ok=True)
+from core.app_paths import get_icon_dir, get_cache_dir, atomic_write_json
 
-META_PATH = os.path.join(PROJECT_ROOT, "cache", "apps_meta.json")
+CACHE_DIR = get_icon_dir()
+META_PATH = os.path.join(get_cache_dir(), "apps_meta.json")
 BIN_DEX = os.path.join(PROJECT_ROOT, "bin", "app_manager")
 
 _SAFE_PKG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -30,6 +32,7 @@ class IconExtractor:
 
     _icon_cache: Dict[str, QIcon] = {}
     _apps_meta: Dict[str, Dict[str, Any]] = {}
+    _meta_lock = threading.Lock()
     _default_icon: Optional[QIcon] = None
     _meta_loaded: bool = False
     _bin_dex_hash: Optional[Tuple[float, int, str]] = None
@@ -123,6 +126,17 @@ class IconExtractor:
 
         cls._default_icon = QIcon(pix)
         return cls._default_icon
+
+    @classmethod
+    def get_app_icon_path(cls, pkg: str) -> str:
+        """纯文件系统检查缓存图标路径（安全用于后台线程，绝不构造 QPixmap）。"""
+        if not _SAFE_PKG_RE.match(pkg or ""):
+            return ""
+        for ext in ("webp", "png"):
+            p = os.path.join(CACHE_DIR, f"{pkg}.{ext}")
+            if os.path.exists(p) and os.path.getsize(p) > 0:
+                return p
+        return ""
 
     @classmethod
     def get_app_icon(cls, device_id: str, pkg_name: str) -> QIcon:
